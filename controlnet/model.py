@@ -17,6 +17,9 @@ LINEART_WEIGHTS = "d9d6d0e5526dd21dfc503f9e42a93ff1f977aa52df3c14e8ac11085b518cb
 LINEART_CONFIG = "7b3ffef6d26ad273aad2fe8cddb9d225f4d5bc8962dcc9c9987925c46a1b2adc"
 TEST_COUNTS = {"top": 5307, "outwear": 2832, "pants": 2531, "dress": 2531, "bag": 4801}
 SIZE = (384, 512)  # PIL uses width, height.
+SKETCH_INPUT = {"source_polarity": "dark_lines_on_light_background",
+                "adapter_polarity": "light_lines_on_dark_background",
+                "transform": "RGB bilinear resize, then 255 - pixel in each channel"}
 TOTAL_UPDATES = 28_365
 NEGATIVE = " worst quality, low quality"
 DEFAULT_CONTROL = Path.home() / "cn_ipa_repro_20261022/pretrained/controlnet"
@@ -89,10 +92,17 @@ def reference_rgb(path):
         return source.convert("RGB").resize(SIZE, Image.Resampling.BILINEAR)
 
 
-def image_tensor(path):
+def control_sketch(path):
+    """Convert the supplied BF sketch into the official SD1.5 lineart control image."""
+    from PIL import ImageOps
+    return ImageOps.invert(reference_rgb(path))
+
+
+def image_tensor(path, *, as_control=False):
     import numpy as np
     import torch
-    pixels = np.asarray(reference_rgb(path), dtype=np.uint8).copy()
+    image = control_sketch(path) if as_control else reference_rgb(path)
+    pixels = np.asarray(image, dtype=np.uint8).copy()
     return torch.from_numpy(pixels).permute(2, 0, 1).float().div_(255)
 
 
@@ -155,7 +165,7 @@ def loss_for(pipe, branch, schedule, batch, generator, device):
     ids = pipe.tokenizer(captions, max_length=pipe.tokenizer.model_max_length,
                          padding="max_length", truncation=True, return_tensors="pt").input_ids
     photo = torch.stack([image_tensor(row["target"]) for row in batch]).mul_(2).sub_(1)
-    sketch = torch.stack([image_tensor(row["sketch"]) for row in batch]).to(device, torch.bfloat16)
+    sketch = torch.stack([image_tensor(row["sketch"], as_control=True) for row in batch]).to(device, torch.bfloat16)
     with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
         text = pipe.text_encoder(ids.to(device))[0]
         posterior = pipe.vae.encode(photo.to(device, torch.bfloat16)).latent_dist
@@ -184,7 +194,8 @@ def save_checkpoint(root, control, optimizer, step, protocol_id, final):
         try:
             control.save_pretrained(staging, safe_serialization=True)
             torch.save(optimizer.state_dict(), staging / "optimizer.pt")
-            (staging / "state.json").write_bytes(encoded({"step": step, "protocol": protocol_id}))
+            (staging / "state.json").write_bytes(encoded({"step": step, "protocol": protocol_id,
+                                                         "sketch_condition": SKETCH_INPUT}))
             staging.rename(destination)
         finally:
             if staging.exists():
@@ -269,6 +280,7 @@ def train(args):
                     "manifest_sha256": file_hash(args.manifest), "script_sha256": file_hash(__file__),
                     "initialization": fixed_init(args.control_init), "base": base_identity(args.base),
                     "base_path": str(args.base.resolve()), "size_wh": SIZE, "seed": args.seed,
+                    "sketch_condition": SKETCH_INPUT,
                     "world": world, "microbatch": args.batch_size, "accumulation": args.grad_accum,
                     "lr": args.lr, "optimizer": "AdamW", "weight_decay": .01, "clip": 1.,
                     "precision": "BF16 autocast / FP32 control master", "text_dropout": .1,
@@ -285,7 +297,7 @@ def train(args):
         step = 0
         if checkpoint:
             state = json.loads((checkpoint / "state.json").read_text())
-            if state["protocol"] != protocol_id:
+            if state["protocol"] != protocol_id or state.get("sketch_condition") != SKETCH_INPUT:
                 raise ValueError("Checkpoint and training protocol differ")
             step = state["step"]
         if step >= limit:
@@ -348,6 +360,9 @@ def infer(args):
     import torch
     device = setup_torch()
     rows = load_rows(args.manifest, False, args.smoke)
+    state = json.loads((args.checkpoint / "state.json").read_text(encoding="utf-8"))
+    if state.get("sketch_condition") != SKETCH_INPUT:
+        raise ValueError("Checkpoint uses a different or undocumented lineart input polarity")
     if not 0 <= args.shard_index < args.num_shards:
         raise ValueError("Invalid shard index")
     if (args.steps != 50 or args.cfg != 7) and not args.smoke:
@@ -359,6 +374,7 @@ def infer(args):
             "control_config_sha256": file_hash(args.checkpoint / "config.json"),
             "script_sha256": file_hash(__file__), "smoke": args.smoke,
             "size_wh": SIZE, "ddim_steps": args.steps, "cfg": args.cfg, "control_scale": 1.,
+            "sketch_condition": SKETCH_INPUT, "training_protocol_sha256": state["protocol"],
             "negative_prompt": NEGATIVE, "swatch_condition": False, "eta": 0}
     pin(root / "inference_protocol.json", spec)
     registration = file_hash(root / "inference_protocol.json")
@@ -377,7 +393,7 @@ def infer(args):
             continue
         if pipe is None:
             pipe = build_pipe(args.base, args.checkpoint, device, False)
-        sketch = reference_rgb(row["sketch"])
+        sketch = control_sketch(row["sketch"])
         with torch.inference_mode():
             result = pipe(prompt=row["text"], negative_prompt=NEGATIVE, image=sketch,
                           width=SIZE[0], height=SIZE[1], num_inference_steps=args.steps,
@@ -391,6 +407,7 @@ def infer(args):
             result.save(tmp)
             metadata = {"protocol": registration, "id": row["id"], "category": row["category"],
                         "seed": seed, "text": row["text"], "sketch_sha256": file_hash(row["sketch"]),
+                        "adapter_sketch_rgb_sha256": hashlib.sha256(sketch.tobytes()).hexdigest(),
                         "image_sha256": file_hash(tmp)}
             # An interruption before the receipt is harmless: the next call regenerates that ID.
             os.replace(tmp, output)

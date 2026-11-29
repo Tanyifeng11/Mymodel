@@ -116,7 +116,7 @@ def control_branch(args, cn, row):
     prompt = "" if torch.rand(1, generator=generator).item() < .1 else row["text"]
     ids = pipe.tokenizer([prompt], padding="max_length", truncation=True,
            max_length=pipe.tokenizer.model_max_length, return_tensors="pt").input_ids
-    sketch = cn.image_tensor(row["sketch"]).unsqueeze(0)
+    sketch = cn.image_tensor(row["sketch"], as_control=True).unsqueeze(0)
     photo = cn.image_tensor(row["target"]).unsqueeze(0).mul_(2).sub_(1)
     # The production loss hardcodes CUDA/BF16. Keep its preparation, scheduler and
     # residual injection here using CPU FP32; the U-Net must retain its input gradient.
@@ -133,7 +133,8 @@ def control_branch(args, cn, row):
     pred = pipe.unet(noisy, t, encoder_hidden_states=text, down_block_additional_residuals=down,
                      mid_block_additional_residual=mid).sample
     result = backward_check(F.mse_loss(pred, noise), branch, frozen)
-    result.update(initialization=init, timestep=int(t.item()), sketch_residuals=len(down))
+    result.update(initialization=init, timestep=int(t.item()), sketch_residuals=len(down),
+                  sketch_condition=cn.SKETCH_INPUT)
     return result
 
 
