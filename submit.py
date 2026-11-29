@@ -368,6 +368,69 @@ def start_one(args, path, data, model, stage):
     print(f"{now()} {model}/{stage} {entry['state']} {entry.get('id')}", flush=True)
 
 
+def replace_pending_with_two(args, path, data, queue, history):
+    old_id = args.replace_pending_with_two
+    matches = [(model, stage, attempts) for model, item in data["models"].items()
+               for stage, attempts in item["jobs"].items()
+               if any(job.get("id") == old_id for job in attempts)]
+    if len(matches) != 1:
+        raise ValueError(f"Expected a tracked job for {old_id}")
+    model, stage, attempts = matches[0]
+    if model == "controlnet" or not stage.startswith("train"):
+        raise ValueError("Two GPUs are supported here only for a paired training stage")
+    old = next(job for job in attempts if job.get("id") == old_id)
+    latest = attempts[-1]
+    if latest is old:
+        fields = dict(token.split("=", 1) for token in checked("scontrol", "show", "job", "-o", old_id).split()
+                      if "=" in token)
+        if (old_id not in queue or queue[old_id][1] != "PENDING" or fields["Reason"] != "JobHeldUser"
+                or fields.get("TresPerNode") != "gres:gpu:A30:4"):
+            raise ValueError(f"Expected a user-held four-A30 job for {old_id}")
+        rev = revision(args.revision)
+        suite = worktree(model, rev)
+        wrap, _, _ = job_command(model, stage, suite)
+        logs = root_for(model) / RUN / "logs"
+        latest = dict(name=old["name"]+"-2g", id=None, revision=rev, submitted=now(),
+                      state="SUBMITTING", source="two-GPU replacement", requested_gpus=2, train_gpus=2, replaces=old_id)
+        attempts.append(latest)
+        save(path, data)
+        proc = subprocess.run([
+            "sbatch", "--parsable", "--hold", "--nodes=1", "--ntasks=1", "--gres=gpu:A30:2",
+            "--account="+fields["Account"], "--qos="+fields["QOS"], "--partition="+fields["Partition"],
+            "--cpus-per-task="+fields["NumCPUs"], "--mem="+fields["MinMemoryNode"], "--time="+fields["TimeLimit"],
+            "--chdir="+fields["WorkDir"], "--job-name="+latest["name"], "--output="+str(logs/(stage+"-%j.log")),
+            "--export=ALL,BF_SUITE="+str(suite), "--wrap="+wrap,
+        ], capture_output=True, text=True, timeout=90)
+        if proc.returncode:
+            if "Batch job submission failed:" in proc.stderr and not any(
+                    term in proc.stderr.lower() for term in ("socket", "timeout", "communication", "connection")):
+                attempts.pop()
+                save(path, data)
+            raise ValueError(proc.stderr.strip() or "Two-GPU submission did not return a job ID")
+        jid = proc.stdout.strip().split(";")[0]
+        if not jid.isdigit():
+            raise ValueError("Could not confirm new job ID; run the same replacement command to reconcile")
+        latest.update(id=jid, state="SUBMITTED")
+        save(path, data)
+    elif latest.get("replaces") != old_id or status_of(latest, queue, history) != "PENDING":
+        raise ValueError(f"Cannot replace {old_id}: the current attempt is {latest.get('id')}")
+
+    new_id = latest["id"]
+    new_job = checked("squeue", "-h", "-j", new_id, "-o", "%T|%b|%r")
+    if new_job != "PENDING|gres:gpu:A30:2|JobHeldUser":
+        raise ValueError(f"Unexpected state for replacement {new_id}: {new_job}")
+    old_job = checked("squeue", "-h", "-u", getpass.getuser(), "-o", "%i|%T|%r").splitlines()
+    original = next((row for row in old_job if row.split("|", 1)[0] == old_id), None)
+    if original:
+        if original != f"{old_id}|PENDING|JobHeldUser":
+            raise ValueError(f"Original job is no longer held: {original}")
+        checked("scancel", "--state=PENDING", old_id)
+    old["state"] = "CANCELLED"
+    save(path, data)
+    checked("scontrol", "release", new_id)
+    print(f"{model}/{stage}: {old_id} -> {new_id}, 2 A30 GPUs", flush=True)
+
+
 def request_retry(args, data, queue, history):
     if args.adopt_four:
         updated = revision(args.revision or "HEAD")
@@ -465,6 +528,9 @@ def tick(args, path):
                 raise ValueError("The given name is not one absent, unresolved submission")
             matches[0].update(state="SUBMIT_REJECTED", error="Operator confirmed no allocation "+now())
             args.confirm_not_submitted = None
+        if args.replace_pending_with_two:
+            replace_pending_with_two(args, path, data, queue, history)
+            return 0
         request_retry(args, data, queue, history)
         if not args.status and not data.get("strict_four_gpu_revision"):
             raise ValueError("Enroll the four-garment, four-GPU protocol with --strict-four-gpus before scheduling")
@@ -532,6 +598,8 @@ def main():
     repair.add_argument("--update-unstarted", choices=DIRS, help="Pin an unsubmitted model to an explicit revised commit")
     repair.add_argument("--strict-four-gpus", "--adopt-four", dest="adopt_four", action="store_true",
                         help="Enroll four garment categories, requesting exactly four GPUs for every new GPU job")
+    repair.add_argument("--replace-pending-with-two", metavar="JOB_ID",
+                        help="Replace one held, paired training job using a compatible two-GPU revision")
     p.add_argument("--confirm-not-submitted", metavar="EXACT_JOB_NAME",
                    help="Resolve an ambiguous submission ONLY after operator verification it never ran")
     p.add_argument("--partition", default="gpu")
@@ -542,6 +610,9 @@ def main():
     args = p.parse_args()
     if not 180 <= args.interval <= 300:
         p.error("--interval must be between 180 and 300 seconds")
+    if args.replace_pending_with_two and (args.watch or args.status or not args.revision or
+                                          not args.replace_pending_with_two.isdigit()):
+        p.error("Use --once --replace-pending-with-two JOB_ID --revision with an exact two-GPU compatible revision")
     if args.status and (args.retry or args.repair_smoke or args.update_unstarted or args.adopt_four or args.confirm_not_submitted):
         p.error("Use --once for state repairs")
     path = root_for("controlnet") / RUN / "workflow-state.json"
