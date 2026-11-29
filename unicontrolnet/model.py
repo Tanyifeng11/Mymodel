@@ -168,7 +168,7 @@ def load_torch(path):
         return torch.load(path, map_location="cpu")
 
 
-def load_generator(args, mode):
+def load_generator(args, mode, device="cuda"):
     config = upstream_config(args, mode)
     from ldm.util import instantiate_from_config
 
@@ -184,11 +184,11 @@ def load_generator(args, mode):
     if any(not key.endswith(".position_ids") for key in missing):
         raise ValueError(f"Incomplete released weights for {mode}: {missing[:10]}")
     model.requires_grad_(False).eval()
-    return model.cuda()
+    return model.to(device)
 
 
 class SwatchEncoder:
-    def __init__(self, args):
+    def __init__(self, args, device="cuda"):
         from transformers import CLIPVisionModelWithProjection
         try:
             from transformers import CLIPImageProcessor as Processor
@@ -204,7 +204,8 @@ class SwatchEncoder:
         missing = [key for key in info["missing_keys"] if not key.endswith("position_ids")]
         if missing or info.get("mismatched_keys"):
             raise ValueError(f"Incomplete CLIP vision/projection weights: {missing}, {info.get('mismatched_keys')}")
-        self.model.cuda().eval().requires_grad_(False)
+        self.device = device
+        self.model.to(device).eval().requires_grad_(False)
         cfg = self.model.config
         if (cfg.hidden_size, cfg.num_hidden_layers, cfg.patch_size, cfg.projection_dim) != (1024, 24, 14, 768):
             raise ValueError("Expected the OpenAI CLIP ViT-L/14 visual encoder, projection 768.")
@@ -214,7 +215,7 @@ class SwatchEncoder:
         images = [rgb(path) for path in files]
         pixels = self.processor(images=images, return_tensors="pt")["pixel_values"]
         # Uni's ContentDetector uses CLIP.get_image_features (pooled projection).
-        return self.model(pixel_values=pixels.cuda()).image_embeds.float()
+        return self.model(pixel_values=pixels.to(self.device)).image_embeds.float()
 
 
 def common_config(args):

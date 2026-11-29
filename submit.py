@@ -1,103 +1,447 @@
-"""Submit the BF experiment Slurm dependency chain once per model and attempt."""
+"""Advance one finite BF comparison under the gpu partition's gpu8 QoS."""
+
 import argparse
-import fcntl
+import datetime as dt
+import getpass
+import hashlib
 import json
 import os
-from pathlib import Path
+import re
 import shlex
 import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
 
 
-DIRECTORIES = {"controlnet": "BF-ControlNet-Sketch", "unicontrolnet": "BF-Uni-ControlNet",
-               "t2iadapter": "BF-T2I-Adapter"}
+DIRS = {"controlnet": "BF-ControlNet-Sketch", "t2iadapter": "BF-T2I-Adapter",
+        "unicontrolnet": "BF-Uni-ControlNet"}
+LABELS = {"controlnet": "ControlNet (Sketch)", "t2iadapter": "T2I-Adapter (Sketch + Style)",
+          "unicontrolnet": "Uni-ControlNet"}
+TARGETS = {"controlnet": (5000, 10000, 15000, 20000, 25000, 28365),
+           "t2iadapter": (3500, 7000, 10500, 0), "unicontrolnet": (3500, 7000, 10500, 0)}
+FAILED = {"FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "BOOT_FAIL",
+          "PREEMPTED", "DEADLINE", "REVOKED", "SPECIAL_EXIT", "SUBMIT_REJECTED"}
+RESTARTABLE = {"TIMEOUT", "NODE_FAIL", "BOOT_FAIL", "PREEMPTED"}
+UNI_SHA = "0379600297ad8840bc84d35c4d911d1e708b519e84ee6a5a0e570365ee64a5a9"
+RUN = "run-20261129"
+HERE = Path(__file__).resolve().parent
 
 
-def command(parts):
-    return subprocess.check_output([str(p) for p in parts], text=True).strip()
+def now():
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def shell(parts):
-    return " ".join(shlex.quote(str(p)) for p in parts)
+def checked(*words):
+    return subprocess.run([str(w) for w in words], check=True, capture_output=True,
+                          text=True, timeout=120).stdout.strip()
+
+
+def save(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False, dir=path.parent) as temp:
+        json.dump(value, temp, indent=2, sort_keys=True)
+        temp.write("\n")
+        temp.flush()
+        os.fsync(temp.fileno())
+    os.replace(temp.name, path)
+    if os.name == "posix":
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def load(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def command(*words):
+    return " ".join(shlex.quote(str(w)) for w in words)
+
+
+def root_for(model):
+    return Path.home() / DIRS[model]
+
+
+def stages(model):
+    return ["smoke"] + [f"train{i}" for i in range(1, len(TARGETS[model])+1)] + ["render", "score", "archive"]
+
+
+def revision(name):
+    if not re.fullmatch(r"(HEAD|[0-9a-fA-F]{7,40})", name):
+        raise ValueError("Use HEAD or an exact Git commit")
+    rev = checked("git", "-C", HERE, "rev-parse", "--verify", name+"^{commit}")
+    if not re.fullmatch("[0-9a-f]{40}", rev):
+        raise ValueError("Invalid code revision")
+    return rev
+
+
+def worktree(model, rev):
+    location = root_for(model) / "revisions" / rev
+    if not location.exists():
+        location.parent.mkdir(parents=True, exist_ok=True)
+        checked("git", "-C", HERE, "worktree", "add", "--detach", location, rev)
+    if checked("git", "-C", location, "rev-parse", "HEAD") != rev or checked(
+            "git", "-C", location, "status", "--porcelain", "--untracked-files=no"):
+        raise ValueError(f"Frozen worktree changed: {location}")
+    return location
+
+
+def stage_record(model_state, stage):
+    items = model_state["jobs"].get(stage, [])
+    return items[-1] if items else None
+
+
+def initialize(args, path):
+    if path.exists():
+        return load(path)
+    rev = revision(args.revision or "HEAD")
+    data = {"version": 2, "created": now(), "generation": 0, "models": {}}
+    for model in DIRS:
+        item = {"revision": rev, "jobs": {}, "last_served": 0}
+        data["models"][model] = item
+        old = root_for(model) / RUN / "jobs-1.json"
+        if old.is_file():
+            previous = load(old)
+            if previous.get("model") != model:
+                raise ValueError(f"Wrong legacy model in {old}")
+            for stage, jid in previous["jobs"].items():
+                if not str(jid).isdigit() or stage not in stages(model):
+                    raise ValueError(f"Unrecognized legacy submission in {old}")
+                if stage != "smoke" and previous["revision"] != rev:
+                    raise ValueError("A formal legacy submission exists on another revision; reconcile it first")
+                item["jobs"][stage] = [{"id": str(jid), "revision": previous["revision"],
+                        "state": "IMPORTED", "source": str(old), "submitted": None,
+                        "smoke_root": str(root_for(model)/RUN/"smoke") if stage == "smoke" else None}]
+    control = data["models"]["controlnet"]
+    imported = stage_record(control, "smoke")
+    if imported and imported["id"] != "128210":
+        raise ValueError(f"Expected existing ControlNet smoke 128210, found {imported['id']}")
+    if not imported:
+        if not args.import_smoke_revision:
+            raise ValueError("Legacy jobs-1.json absent: supply --import-smoke-revision for known job 128210")
+        control["jobs"]["smoke"] = [{"id":"128210", "revision":revision(args.import_smoke_revision),
+              "state":"IMPORTED", "source":"explicit known smoke", "submitted":None,
+              "smoke_root":str(root_for("controlnet")/RUN/"smoke")}]
+    save(path, data)
+    return data
+
+
+def scan(user, created):
+    # Count ALL of this user's visible allocations / individually expanded array tasks.
+    queue = {}
+    for line in checked("squeue", "-r", "-h", "-u", user, "-o", "%i|%j|%T|%P").splitlines():
+        jid, name, state, partition = line.split("|", 3)
+        queue[jid.strip()] = (name.strip(), state.strip(), partition.strip())
+    # 128210 can predate installation. Use start date of the experiment or the controller, whichever is earlier.
+    since = min("2026-11-28", created[:10])
+    history = {}
+    for line in checked("sacct", "-X", "-n", "-P", "-u", user, "-S", since,
+                        "-o", "JobIDRaw,JobName%90,State,ExitCode").splitlines():
+        cols = line.split("|")
+        if len(cols) < 4:
+            raise ValueError("Incomplete accounting response")
+        jid, name, state, rc = [v.strip() for v in cols[:4]]
+        if jid.isdigit() and state:
+            history[jid] = (name, state.split()[0].rstrip("+"), rc)
+    return queue, history
+
+
+def status_of(record, queue, history):
+    jid = record.get("id")
+    if not jid:
+        if record["state"] == "SUBMIT_REJECTED":
+            return "SUBMIT_REJECTED"
+        # Submission may have succeeded before the receipt reached disk. Rebind by
+        # the persisted per-attempt name; an absent job is never blindly resubmitted.
+        found = {k for src in (queue, history) for k, v in src.items() if v[0] == record["name"]}
+        if len(found) != 1:
+            return "SUBMISSION_UNCERTAIN" if not found else "DUPLICATE_NAME"
+        record["id"] = jid = found.pop()
+    if jid in queue and queue[jid][1] not in FAILED | {"COMPLETED"}:
+        return queue[jid][1]
+    if jid in history:
+        _, status, rc = history[jid]
+        record["exit_code"] = rc
+        if status == "COMPLETED" and rc != "0:0":
+            return "FAILED"
+        return status
+    return "AWAITING_ACCOUNTING"
+
+
+def uni_ready(model_state):
+    p = root_for("unicontrolnet") / "weights/uni.ckpt"
+    if not p.is_file() or p.stat().st_size != 6102119495:
+        return False
+    stat = p.stat()
+    key = [stat.st_ino, stat.st_size, stat.st_mtime_ns]
+    if model_state.get("uni_checked") != key:
+        h = hashlib.sha256()
+        with p.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(8*1024**2), b""):
+                h.update(chunk)
+        model_state.update(uni_checked=key, uni_sha256=h.hexdigest())
+    return model_state["uni_sha256"] == UNI_SHA
+
+
+def validated_smoke(model, record):
+    where = Path(record["smoke_root"]) / "scores/summary.json"
+    try:
+        summary = load(where)
+        panels = summary["panels"]
+        return (summary["model"] == LABELS[model] and summary["scope"] == "smoke"
+                and panels["five_categories"]["n"] == 5 and panels["four_garment_categories"]["n"] == 4)
+    except (OSError, KeyError, ValueError):
+        return False
+
+
+def candidate(data, model, queue, history):
+    item = data["models"][model]
+    if item.get("workflow_error"):
+        return None, "WORKFLOW_ERROR", item["workflow_error"]["stage"]
+    for stage in stages(model):
+        record = stage_record(item, stage)
+        if record:
+            current = status_of(record, queue, history)
+            record["state"] = current
+            if current == "COMPLETED":
+                if stage != "smoke":
+                    continue
+                if not validated_smoke(model, record) and item.get("retry") != stage:
+                    return None, "SMOKE_RECEIPT_MISSING", stage
+                if record["revision"] != item["revision"] and "compatible_with" not in record:
+                    changed = checked("git", "-C", HERE, "diff", "--name-only", record["revision"],
+                                      item["revision"], "--", model, "score.py",
+                                      *(["paired_train.sh"] if model != "controlnet" else []))
+                    record["compatible_with"] = item["revision"] if not changed else ""
+                if item.get("retry") != stage and (record["revision"] == item["revision"]
+                                                    or record.get("compatible_with") == item["revision"]):
+                    continue
+                # A successful older smoke with different model/scoring code requires a fresh run.
+            elif current not in FAILED:
+                return None, current, stage
+            elif item.get("retry") != stage and not (
+                    current in RESTARTABLE and stage != "smoke" and len(item["jobs"][stage]) < 3):
+                return None, current, stage
+        if model == "unicontrolnet" and not uni_ready(item):
+            return None, "AWAITING_UNI_WEIGHT_SHA256", stage
+        return stage, "READY", stage
+    return None, "FINISHED", "archive"
+
+
+def job_command(model, stage, suite, render_gpus):
+    worker = lambda *args: command("bash", suite/"run.sh", model, *args)
+    pair = lambda *args: command("bash", suite/"paired_train.sh", model, *args)
+    if stage == "smoke":
+        if model != "controlnet":
+            return pair("smoke"), 2, 3
+        return " && ".join([worker("smoke-train", "single", 1), worker("smoke-train","single",2),
+                            worker("smoke-render"), worker("smoke-score")]), 2, 3
+    if stage.startswith("train"):
+        end = TARGETS[model][int(stage[5:])-1]
+        return (worker("train","single",end) if model == "controlnet" else pair("formal",end)), 2, 72
+    if stage == "render":
+        # One allocation, disjoint rank-strided manifest slices, no Slurm array.
+        script = '\n'.join(['set -euo pipefail', 'IFS=, read -ra gpu <<< "${CUDA_VISIBLE_DEVICES:?}"',
+            f'[[ ${{#gpu[@]}} -eq {render_gpus} ]]', 'pids=()',
+            'for i in "${!gpu[@]}"; do',
+            '  CUDA_VISIBLE_DEVICES="${gpu[$i]}" BF_RENDER_INDEX="$i" BF_RENDER_SHARDS="${#gpu[@]}" ' +
+                worker("render") + ' &', '  pids+=("$!")', 'done',
+            'rc=0; for pid in "${pids[@]}"; do wait "$pid" || rc=$?; done', 'exit "$rc"'])
+        return command("bash","-c",script), render_gpus, 96
+    if stage == "score":
+        return worker("score"), 1, 20
+    archive = command(Path.home()/".conda/envs/Mymodel/bin/python", suite/"archive_results.py")
+    target = shlex.quote(str(root_for(model)/("transfer-"+RUN)))
+    return f"if test -d {target}; then {archive} verify {target}; else {archive} pack {model}; fi", 0, 12
+
+
+def start_one(args, path, data, model, stage):
+    item = data["models"][model]
+    suite = worktree(model, item["revision"])
+    wrap, gpus, hours = job_command(model, stage, suite, args.render_gpus)
+    if stage == "render":
+        hours = args.render_hours
+    run = root_for(model) / RUN
+    logs = run/"logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex[:10]
+    name = f"bf3-{model[:3]}-{stage}-{token}"
+    env = ["ALL", "BF_SUITE="+str(suite), "BF_TRAIN_GPUS="+(
+                "2" if model=="controlnet" and (stage.startswith("train") or stage=="smoke") else "1")]
+    entry = {"name": name, "id": None, "revision": item["revision"],
+             "submitted": now(), "state": "SUBMITTING", "source":"controller"}
+    if stage == "smoke":
+        entry["smoke_root"] = str(run/"smoke-attempts"/(item["revision"][:12]+"-"+token))
+        env.append("BF_SMOKE_ROOT="+entry["smoke_root"])
+    opts = ["sbatch", "--parsable", "--partition="+(args.partition if gpus else args.cpu_partition),
+            "--nodes=1", "--ntasks=1", "--cpus-per-task="+str(max(6,4*gpus)),
+            "--mem="+str(max(48,32*gpus))+"G", f"--time={hours}:00:00", "--job-name="+name,
+            "--output="+str(logs/(stage+"-%j.log")), "--export="+",".join(env)]
+    if gpus:
+        opts += ["--gres=gpu:" + (args.gres_type+":" if args.gres_type else "") + str(gpus)]
+    jobs = item["jobs"].setdefault(stage, [])
+    jobs.append(entry)
+    save(path, data)
+    try:
+        proc = subprocess.run(opts+["--wrap="+wrap], capture_output=True, text=True, timeout=90)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        entry.update(state="SUBMISSION_UNCERTAIN", error=str(exc))
+        save(path, data)
+        return
+    if proc.returncode:
+        error = proc.stderr.strip() or proc.stdout.strip()
+        limit = any(s in error.lower() for s in ("qosmaxsubmit", "assocmaxsubmit", "job violates accounting/qos policy",
+                    "maximum number of jobs", "qosmaxjobs", "job submit limit"))
+        if limit:
+            jobs.pop()  # Slurm explicitly rejected this submission, no job ID was issued.
+            item["deferred"] = {"time":now(), "reason":error, "stage":stage}
+        elif ("batch job submission failed" in error.lower() and not any(
+                w in error.lower() for w in ("socket", "timeout", "communication", "connection"))):
+            entry.update(state="SUBMIT_REJECTED", error=error)
+        else:
+            entry.update(state="SUBMISSION_UNCERTAIN", error=error)
+        save(path, data)
+        print(f"{model}/{stage}: {error}", file=sys.stderr, flush=True)
+        return
+    jid = proc.stdout.strip().split(";")[0]
+    if jid.isdigit():
+        entry.update(id=jid, state="SUBMITTED")
+        item.pop("retry", None)
+        item.pop("deferred", None)
+        data["generation"] += 1
+        item["last_served"] = data["generation"]
+    else:
+        entry.update(state="SUBMISSION_UNCERTAIN", error=proc.stdout.strip())
+    save(path, data)
+    print(f"{now()} {model}/{stage} {entry['state']} {entry.get('id')}", flush=True)
+
+
+def request_retry(args, data, queue, history):
+    model = args.retry or args.repair_smoke
+    if not model:
+        return
+    item = data["models"][model]
+    _, status, stage = candidate(data, model, queue, history)
+    if status not in FAILED | {"SMOKE_RECEIPT_MISSING", "WORKFLOW_ERROR"}:
+        raise ValueError(f"Cannot retry {model}: {stage} is {status}")
+    if args.repair_smoke:
+        if stage != "smoke" or any(job != "smoke" for job in item["jobs"]):
+            raise ValueError("A revision may change only for a failed smoke before formal training")
+        new = revision(args.revision or "HEAD")
+        item.setdefault("repairs", []).append({"from":item["revision"], "to":new, "time":now()})
+        item["revision"] = new
+    item["retry"] = stage
+    item.pop("workflow_error", None)
+    args.retry = args.repair_smoke = None
+
+
+def tick(args, path):
+    # Release the lock between polls so a separate --status / repair invocation can run.
+    import fcntl
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with (path.parent / ".workflow.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = initialize(args, path)
+        queue, history = scan(getpass.getuser(), data["created"])
+        if args.confirm_not_submitted:
+            target = args.confirm_not_submitted
+            matches = [r for v in data["models"].values() for group in v["jobs"].values()
+                       for r in group if r.get("name") == target and not r.get("id")]
+            if len(matches) != 1 or status_of(matches[0], queue, history) != "SUBMISSION_UNCERTAIN":
+                raise ValueError("The given name is not one absent, unresolved submission")
+            matches[0].update(state="SUBMIT_REJECTED", error="Operator confirmed no allocation "+now())
+            args.confirm_not_submitted = None
+        request_retry(args, data, queue, history)
+        choices, statuses = [], {}
+        for model in DIRS:
+            item = data["models"][model]
+            try:
+                stage, status, position = candidate(data, model, queue, history)
+            except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+                stage = None
+                status = "WORKFLOW_ERROR"
+                position = next((s for s in stages(model) if not stage_record(item, s) or
+                                 stage_record(item, s)["state"] != "COMPLETED"), "archive")
+                item["workflow_error"] = {"stage":position, "detail":str(exc)}
+            record = stage_record(item, position)
+            statuses[model] = {"stage":position, "status":status, "job_id":record.get("id") if record else None,
+                               "revision":item["revision"]}
+            if record and status in FAILED | {"SUBMISSION_UNCERTAIN","DUPLICATE_NAME","SMOKE_RECEIPT_MISSING"}:
+                statuses[model].update(error=record.get("error") or record.get("exit_code"),
+                                       submission_name=record.get("name"))
+            if status == "WORKFLOW_ERROR":
+                statuses[model]["error"] = item["workflow_error"]["detail"]
+            if stage:
+                choices.append((stage != "smoke", item["last_served"], model, stage))
+        # Include freshly acknowledged allocations missing in both views, as well as outstanding intents.
+        invisible = sum(1 for v in data["models"].values() for j in v["jobs"].values()
+                        for r in j[-1:] if r["state"] in {"SUBMITTING","SUBMITTED","SUBMISSION_UNCERTAIN",
+                                              "AWAITING_ACCOUNTING","DUPLICATE_NAME"} and r.get("id") not in queue)
+        occupied = len(queue) + invisible
+        running = sum(x[1] in {"RUNNING","COMPLETING","CONFIGURING"} for x in queue.values())
+        state = {"checked":now(), "running":running, "visible_jobs":len(queue),
+                 "reserved_unobserved":invisible, "models":statuses}
+        data["latest"] = state
+        save(path, data)
+        print(json.dumps(state, ensure_ascii=False), flush=True)
+        if choices and occupied < 4 and not args.status:
+            _, _, model, stage = min(choices)
+            try:
+                start_one(args, path, data, model, stage)
+            except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+                data["models"][model]["workflow_error"] = {"stage":stage,"detail":str(exc)}
+                save(path, data)
+                print(f"{model}/{stage}: {exc}", file=sys.stderr, flush=True)
+        if all(s["status"] == "FINISHED" for s in statuses.values()):
+            return 0
+        terminal = FAILED | {"FINISHED", "SMOKE_RECEIPT_MISSING", "DUPLICATE_NAME", "WORKFLOW_ERROR"}
+        if all(s["status"] in terminal for s in statuses.values()):
+            return 2
+        return None
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("model", choices=DIRECTORIES)
-    parser.add_argument("--attempt", type=int, default=1)
-    parser.add_argument("--existing-smoke", help="Existing job covering resume, rendering and scoring")
-    parser.add_argument("--render-shards", type=int, default=24)
-    parser.add_argument("--render-concurrency", type=int, default=4)
-    a = parser.parse_args()
-    root = Path.home() / DIRECTORIES[a.model]
-    run = root / "run-20261129"
-    logs = run / "logs"
-    logs.mkdir(parents=True, exist_ok=True)
-    live = Path(__file__).resolve().parent
-    revision = command(["git", "-C", live, "rev-parse", "HEAD"])
-    suite = root / "revisions" / revision
-    lock = (run / "submission.lock").open("a")
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    if not suite.exists():
-        suite.parent.mkdir(exist_ok=True)
-        command(["git", "-C", live, "worktree", "add", "--detach", suite, revision])
-    bundle = run / ("jobs-%d.json" % a.attempt)
-    data = json.loads(bundle.read_text()) if bundle.exists() else dict(model=a.model, revision=revision, jobs={})
-    if data["revision"] != revision:
-        raise RuntimeError("Existing attempt uses another code revision. Inspect state before a new attempt.")
-    jobs = data["jobs"]
-    def record(name, job):
-        jobs[name] = job
-        tmp = bundle.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n")
-        os.replace(tmp, bundle)
-        print(name, job, flush=True)
-        return job
-
-    def submit(name, cmd, after=None, gpus=2, hours=48, array=False):
-        if name in jobs:
-            return jobs[name]
-        opts = ["sbatch", "--parsable", "--partition=" + ("gpu" if gpus else "cpu"),
-                "--nodes=1", "--ntasks=1", "--cpus-per-task=" + str(8 if gpus or name == "archive" else 2),
-                "--mem=" + ("72G" if gpus == 2 else "40G"),
-                "--time=%d:00:00" % hours, "--job-name=bf3-%s-%s" % (a.model[:3], name),
-                "--output=" + str(logs / (name + ("-%A_%a.log" if array else "-%j.log"))),
-                "--export=ALL,BF_SUITE=%s,BF_TRAIN_GPUS=%s,BF_RENDER_SHARDS=%s" %
-                (suite, 2 if gpus == 2 and a.model == "controlnet" else 1,
-                 a.render_shards if array else 1)]
-        if gpus:
-            opts.append("--gres=gpu:A30:" + str(gpus))
-        if after:
-            opts.extend(["--dependency=afterok:" + after, "--kill-on-invalid-dep=yes"])
-        if array:
-            opts.append("--array=0-%d%%%d" % (a.render_shards - 1, a.render_concurrency))
-        job = command(opts + ["--wrap=" + cmd]).split(";")[0]
-        if not job.isdigit():
-            raise ValueError("Unexpected sbatch response: " + job)
-        return record(name, job)
-
-    worker = ["bash", suite / "run.sh", a.model]
-    pair = ["bash", suite / "paired_train.sh", a.model]
-    if a.existing_smoke and "smoke" not in jobs:
-        if not a.existing_smoke.isdigit():
-            raise ValueError("Expected Slurm job ID")
-        record("smoke", a.existing_smoke)
-    if a.model == "controlnet":
-        smoke = " && ".join(shell(worker + [stage] + sub) for stage, sub in [
-            ("smoke-train", ["single", 1]), ("smoke-train", ["single", 2]),
-            ("smoke-render", []), ("smoke-score", [])])
-        targets = (5000, 10000, 15000, 20000, 25000, 28365)
-    else:
-        smoke = shell(pair + ["smoke"])
-        targets = (3500, 7000, 10500, 0)  # 0 lets each branch end at its own exact budget.
-    previous = submit("smoke", smoke, hours=3)
-    for i, end in enumerate(targets, 1):
-        work = worker + ["train", "single", end] if a.model == "controlnet" else pair + ["formal", end]
-        previous = submit("train%d" % i, shell(work), after=previous, hours=72)
-    rendered = submit("render", shell(worker + ["render"]), after=previous, gpus=1, array=True, hours=40)
-    scored = submit("score", shell(worker + ["score"]), after=rendered, gpus=1, hours=20)
-    submit("archive", shell([Path.home() / ".conda/envs/Mymodel/bin/python",
-                             suite / "archive_results.py", "pack", a.model]), after=scored, gpus=0, hours=12)
+    p = argparse.ArgumentParser(description=__doc__)
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="One scheduling decision (default)")
+    mode.add_argument("--watch", action="store_true", help="Poll every 3–5 minutes until finished or failed")
+    mode.add_argument("--status", action="store_true", help="Refresh status without submitting")
+    p.add_argument("--interval", type=int, default=240)
+    p.add_argument("--revision", help="Git commit for initial formal enrollment or requested smoke repair")
+    p.add_argument("--import-smoke-revision", help="Original code commit for 128210 if jobs-1.json is missing")
+    repair = p.add_mutually_exclusive_group()
+    repair.add_argument("--retry", choices=DIRS, help="Retry a confirmed failed stage on its frozen revision")
+    repair.add_argument("--repair-smoke", choices=DIRS, help="Validate revised code in a fresh smoke directory")
+    p.add_argument("--confirm-not-submitted", metavar="EXACT_JOB_NAME",
+                   help="Resolve an ambiguous submission ONLY after operator verification it never ran")
+    p.add_argument("--partition", default="gpu")
+    p.add_argument("--cpu-partition", default="cpu")
+    p.add_argument("--gres-type", default="A30")
+    p.add_argument("--render-gpus", type=int, choices=(2,3,4), default=2)
+    p.add_argument("--render-hours", type=int, choices=range(72,121), metavar="72..120", default=96)
+    args = p.parse_args()
+    if not 180 <= args.interval <= 300:
+        p.error("--interval must be between 180 and 300 seconds")
+    if args.status and (args.retry or args.repair_smoke or args.confirm_not_submitted):
+        p.error("Use --once for state repairs")
+    path = root_for("controlnet") / RUN / "workflow-state.json"
+    while True:
+        try:
+            result = tick(args, path)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+            print(f"{now()} Workflow check deferred: {exc} {getattr(exc,'stderr','')}", file=sys.stderr, flush=True)
+            if not args.watch:
+                return 1
+            result = None
+        if result is not None or not args.watch:
+            return result or 0
+        time.sleep(args.interval)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

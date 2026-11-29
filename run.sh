@@ -22,6 +22,20 @@ clip="${BF_CLIP:-$HOME/Mymodel/models/clip/models/image_encoder}"
 entry="$suite/$model/model.py"
 out="$root/run-20261129"
 mkdir -p "$out/logs"
+printf 'runtime job=%s node=%s revision=%s model=%s stage=%s branch=%s\n' \
+    "${SLURM_JOB_ID:-local}" "$(hostname)" "$(git -C "$suite" rev-parse HEAD)" "$model" "$stage" "$branch"
+"$py" - <<'PY'
+import json, platform, subprocess, torch
+try:
+    driver = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], text=True
+    ).splitlines()[0]
+except (OSError, subprocess.SubprocessError, IndexError):
+    driver = None
+print(json.dumps(dict(python=platform.python_version(), torch=str(torch.__version__),
+                      cuda_runtime=torch.version.cuda, driver=driver,
+                      visible_gpus=[torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())])))
+PY
 if [[ "$stage" == prepare ]]; then exec "$py" "$suite/prepare.py"; fi
 test -s "$manifests/registration.json"
 worker_count="${BF_TRAIN_GPUS:-1}"
@@ -48,7 +62,7 @@ case "$model" in
         if [[ "$branch" == sketch ]]; then budget=14183; else budget=14182; fi ;;
 esac
 case "$stage" in
-    smoke-train|smoke-render|smoke-score) out="$out/smoke"; prefix=smoke_; small=true ;;
+    smoke-train|smoke-render|smoke-score) out="${BF_SMOKE_ROOT:-$out/smoke}"; prefix=smoke_; small=true ;;
     train|render|score) prefix=""; small=false ;;
     *) echo "Unknown stage $stage" >&2; exit 2 ;;
 esac
@@ -75,7 +89,7 @@ if [[ "$stage" == *render ]]; then
     esac
     exec "$py" "$entry" infer "${common[@]}" "${infer_args[@]}" \
         --manifest "$manifests/${prefix}test.jsonl" --output "$out/images" --steps 50 --cfg 7 \
-        --shard-index "${SLURM_ARRAY_TASK_ID:-0}" --num-shards "${BF_RENDER_SHARDS:-1}"
+        --shard-index "${BF_RENDER_INDEX:-${SLURM_ARRAY_TASK_ID:-0}}" --num-shards "${BF_RENDER_SHARDS:-1}"
 fi
 score_args=()
 if $small; then score_args+=(--smoke); fi
