@@ -28,6 +28,7 @@ UPSTREAM_FILES = {
 SIZE = (384, 512)  # PIL takes width, height
 RESIZE = getattr(Image, "Resampling", Image).BILINEAR
 STEPS = {"local": 14183, "global": 14182}
+SKETCH_SLOT_POLARITY = "dark-on-light"
 
 
 def file_hash(path):
@@ -94,10 +95,13 @@ def rgb(path):
         return image.convert("RGB")
 
 
-def sketch_tensor(path, dark_lines):
+def sketch_tensor(path, source_polarity):
     image = rgb(path).convert("L").resize(SIZE, RESIZE)
-    if dark_lines:
+    # The fourth detected map in the official demo is black pencil on white paper.
+    if source_polarity == "light-on-dark":
         image = ImageOps.invert(image)
+    elif source_polarity != SKETCH_SLOT_POLARITY:
+        raise ValueError(f"Unknown input sketch polarity: {source_polarity}")
     plane = torch.from_numpy(np.array(image, dtype=np.uint8)).float().div_(255)
     # The seven official RGB slots are canny, mlsd, hed, sketch, pose, depth, seg.
     local = torch.zeros(21, SIZE[1], SIZE[0])
@@ -231,20 +235,21 @@ def common_config(args):
                 text_base=str(args.base.resolve()) if args.base is not None else str(args.clip.resolve()),
                 processor=str(args.processor.resolve()) if args.processor is not None else "clip-or-sd-feature-extractor",
                 manifest_sha256=file_hash(args.manifest), size_wh=list(SIZE),
-                sketch_polarity=args.sketch_polarity, precision=args.precision)
+                sketch_input_polarity=args.sketch_polarity, sketch_adapter_polarity=SKETCH_SLOT_POLARITY,
+                precision=args.precision)
 
 
 def autocast(args):
     return torch.cuda.amp.autocast(enabled=args.precision == "bf16", dtype=torch.bfloat16)
 
 
-def training_inputs(model, branch, batch, encoder, dark_lines):
+def training_inputs(model, branch, batch, encoder, source_polarity):
     photos = np.stack([np.array(rgb(r["target"]).resize(SIZE, RESIZE)) for r in batch])
     x = torch.from_numpy(photos).float().div_(127.5).sub_(1.0)
     texts = [r["text"] if random.random() >= 0.5 else "" for r in batch]
     local, glob = [], []
     if branch == "local":
-        local = torch.stack([sketch_tensor(r["sketch"], dark_lines) for r in batch])
+        local = torch.stack([sketch_tensor(r["sketch"], source_polarity) for r in batch])
         for i in range(len(batch)):
             if random.random() < 0.5:
                 local[i].zero_()
@@ -261,7 +266,6 @@ def training_inputs(model, branch, batch, encoder, dark_lines):
 def train(args):
     import fcntl
     rows = records(args.manifest, training=True)
-    dark_lines = args.sketch_polarity == "dark-on-light"
     steps = args.updates or STEPS[args.branch]
     config = common_config(args)
     config.update(mode="train", branch=args.branch, updates=steps, seed=args.seed,
@@ -305,7 +309,7 @@ def train(args):
         total = torch.zeros((), device="cuda")
         for _ in range(args.grad_accum):
             batch = [rows[j] for j in next(batches)]
-            z, cond = training_inputs(model, args.branch, batch, encoder, dark_lines)
+            z, cond = training_inputs(model, args.branch, batch, encoder, args.sketch_polarity)
             with autocast(args):
                 loss, _ = model(z, cond)
             (loss / args.grad_accum).backward()
@@ -335,8 +339,8 @@ def load_adapter(model, path, branch, cfg):
     training = obj["protocol"]
     if training["branch"] != branch or obj["step"] != training["updates"]:
         raise ValueError(f"Expected a completed {branch} checkpoint")
-    for key in ("upstream", "release_sha256", "size_wh", "sketch_polarity"):
-        if training[key] != cfg[key]:
+    for key in ("upstream", "release_sha256", "size_wh", "sketch_input_polarity", "sketch_adapter_polarity"):
+        if training.get(key) != cfg[key]:
             raise ValueError(f"{branch} {key} disagrees with inference")
     getattr(model, branch + "_adapter").load_state_dict(obj["adapter"], strict=True)
     return training
@@ -362,7 +366,6 @@ def infer(args):
     from models.ddim_hacked import DDIMSampler
     sampler = DDIMSampler(model)
     unconditional_text = model.get_learned_conditioning([args.negative_prompt])
-    dark_lines = args.sketch_polarity == "dark-on-light"
     for row in rows[:args.limit][args.shard_index::args.num_shards]:
         path = args.output / row["category"] / (row["id"] + ".png")
         if path.exists():
@@ -371,7 +374,7 @@ def infer(args):
                     raise ValueError(f"Invalid existing render: {path}")
                 saved.verify()
             continue
-        local = sketch_tensor(row["sketch"], dark_lines)[None].cuda()
+        local = sketch_tensor(row["sketch"], args.sketch_polarity)[None].cuda()
         glob = encoder([row["swatch"]])
         prompt = model.get_learned_conditioning([row["text"]])
         cond = dict(local_control=[local], global_control=[glob], c_crossattn=[prompt])
@@ -407,7 +410,7 @@ def main():
         sub.add_argument("--processor", type=Path, default=os.environ.get("BF_UNI_PROCESSOR"),
                          help="Optional folder holding the OpenAI CLIP image processor configuration")
         sub.add_argument("--sketch-polarity", choices=["dark-on-light","light-on-dark"],
-                         default="dark-on-light")
+                         default="dark-on-light", help="Input file polarity. Uni's sketch slot always uses dark lines on white.")
         sub.add_argument("--precision", choices=["bf16","fp32"], default="bf16")
     train_cli.add_argument("--branch", choices=list(STEPS), required=True)
     train_cli.add_argument("--updates", type=int)

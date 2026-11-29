@@ -322,6 +322,16 @@ def start_one(args, path, data, model, stage):
 
 
 def request_retry(args, data, queue, history):
+    if args.update_unstarted:
+        model = args.update_unstarted
+        item = data["models"][model]
+        if any(item["jobs"].values()) or not args.revision:
+            raise ValueError("Updating a model before its first submission requires no job attempts and an explicit revision")
+        new = revision(args.revision)
+        if item["revision"] != new:
+            item.setdefault("revision_history", []).append({"from": item["revision"], "to": new, "time": now()})
+            item["revision"] = new
+        args.update_unstarted = None
     model = args.retry or args.repair_smoke
     if not model:
         return
@@ -417,6 +427,7 @@ def main():
     repair = p.add_mutually_exclusive_group()
     repair.add_argument("--retry", choices=DIRS, help="Retry a confirmed failed stage on its frozen revision")
     repair.add_argument("--repair-smoke", choices=DIRS, help="Validate revised code in a fresh smoke directory")
+    repair.add_argument("--update-unstarted", choices=DIRS, help="Pin an unsubmitted model to an explicit revised commit")
     p.add_argument("--confirm-not-submitted", metavar="EXACT_JOB_NAME",
                    help="Resolve an ambiguous submission ONLY after operator verification it never ran")
     p.add_argument("--partition", default="gpu")
@@ -427,7 +438,7 @@ def main():
     args = p.parse_args()
     if not 180 <= args.interval <= 300:
         p.error("--interval must be between 180 and 300 seconds")
-    if args.status and (args.retry or args.repair_smoke or args.confirm_not_submitted):
+    if args.status and (args.retry or args.repair_smoke or args.update_unstarted or args.confirm_not_submitted):
         p.error("Use --once for state repairs")
     path = root_for("controlnet") / RUN / "workflow-state.json"
     while True:
