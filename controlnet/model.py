@@ -15,7 +15,8 @@ TRAIN_SIZE = 45_384
 TRAIN_SIGNATURE = "71db11d545148ee4fb77137a5dd06acfb46263f123775a1cbb37066eaee0afcf"
 LINEART_WEIGHTS = "d9d6d0e5526dd21dfc503f9e42a93ff1f977aa52df3c14e8ac11085b518cb114"
 LINEART_CONFIG = "7b3ffef6d26ad273aad2fe8cddb9d225f4d5bc8962dcc9c9987925c46a1b2adc"
-TEST_COUNTS = {"top": 5307, "outwear": 2832, "pants": 2531, "dress": 2531, "bag": 4801}
+TEST_COUNTS = {"top": 5307, "outwear": 2832, "pants": 2531, "dress": 2531}
+TEST_IDS = "aef964c447574f7bb3cc040933f78a824a3c71d8d979ebc49b82a55cd4c5fd0f"
 SIZE = (384, 512)  # PIL uses width, height.
 SKETCH_INPUT = {"source_polarity": "dark_lines_on_light_background",
                 "adapter_polarity": "light_lines_on_dark_background",
@@ -82,7 +83,15 @@ def load_rows(path, training, smoke):
             raise ValueError("Invalid or repeated inference ID")
         counts = Counter(row["category"] for row in rows)
         if set(counts) - TEST_COUNTS.keys() or (not smoke and counts != TEST_COUNTS):
-            raise ValueError(f"Unexpected five-category test composition: {counts}")
+            raise ValueError(f"Unexpected four-category test composition: {counts}")
+        keys = sorted(row["category"] + "/" + str(row["id"]) for row in rows)
+        population = hashlib.sha256(("\n".join(keys) + "\n").encode()).hexdigest()
+        if not smoke and population != TEST_IDS:
+            raise ValueError("Formal inference requires the registered 13,201 four-category test IDs")
+        registration = json.loads((path.parent / "registration_four.json").read_text(encoding="utf-8"))
+        key = "smoke_test_four" if smoke else "test_four"
+        if registration["population_sha256"] != TEST_IDS or registration["sha256"][key] != file_hash(path):
+            raise ValueError("Test inputs, prompts or seeds differ from the frozen registration")
     return rows
 
 

@@ -37,12 +37,11 @@ print(json.dumps(dict(python=platform.python_version(), torch=str(torch.__versio
                       visible_gpus=[torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())])))
 PY
 if [[ "$stage" == prepare ]]; then exec "$py" "$suite/prepare.py"; fi
-test -s "$manifests/registration.json"
+test -s "$manifests/registration_four.json"
 worker_count="${BF_TRAIN_GPUS:-1}"
 case "$worker_count" in 1|2|4|8) ;; *) exit 2 ;; esac
 runner=("$py")
 if (( worker_count > 1 )); then
-    [[ "$model" != unicontrolnet ]] || { echo "Train Uni branches on separate GPUs" >&2; exit 2; }
     runner+=(-m torch.distributed.run --standalone --nproc_per_node="$worker_count")
 fi
 common=(); train_args=(); infer_args=(); train_stop=--stop-after
@@ -67,6 +66,8 @@ case "$stage" in
     *) echo "Unknown stage $stage" >&2; exit 2 ;;
 esac
 if [[ "$stage" == *train ]]; then
+    printf '{"event":"training_layout","stage":"%s","job_id":"%s","branch":"%s","world":%d,"microbatch":1,"accumulation":%d,"effective_batch":8}\n' \
+        "$stage" "${SLURM_JOB_ID:-local}" "$branch" "$worker_count" "$((8/worker_count))"
     if $small; then budget=2; save_every=1; else save_every=250; fi
     if [[ "$model" == controlnet ]] && $small; then train_args+=(--smoke); fi
     if (( end > 0 )); then train_args+=("$train_stop" "$end"); fi
@@ -76,6 +77,14 @@ if [[ "$stage" == *train ]]; then
         --save-every "$save_every" --seed 42 --lr 0.00001
 fi
 if [[ "$stage" == *render ]]; then
+    "$py" - "$manifests" "${prefix}test_four" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+folder, key = Path(sys.argv[1]), sys.argv[2]
+registered = json.loads((folder / "registration_four.json").read_text())["sha256"][key]
+if hashlib.sha256((folder / (key + ".jsonl")).read_bytes()).hexdigest() != registered:
+    sys.exit("Four-category inference manifest differs from its registration")
+PY
     case "$model" in
         controlnet)
             infer_args=(--checkpoint "$out/train/single/final")
@@ -88,11 +97,11 @@ if [[ "$stage" == *render ]]; then
                         --style-checkpoint "$out/train/style/adapter-final.pt") ;;
     esac
     exec "$py" "$entry" infer "${common[@]}" "${infer_args[@]}" \
-        --manifest "$manifests/${prefix}test.jsonl" --output "$out/images" --steps 50 --cfg 7 \
+        --manifest "$manifests/${prefix}test_four.jsonl" --output "$out/images" --steps 50 --cfg 7 \
         --shard-index "${BF_RENDER_INDEX:-${SLURM_ARRAY_TASK_ID:-0}}" --num-shards "${BF_RENDER_SHARDS:-1}"
 fi
 score_args=()
 if $small; then score_args+=(--smoke); fi
-exec "$py" "$suite/score.py" --manifest "$manifests/${prefix}test.jsonl" \
+exec "$py" "$suite/score.py" --manifest "$manifests/${prefix}test_four.jsonl" \
     --images "$out/images" --output "$out/scores" --model "$label" \
     --device "${BF_SCORE_DEVICE:-cuda}" "${score_args[@]}"

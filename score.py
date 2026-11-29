@@ -1,4 +1,4 @@
-"""Score all five BF categories and the four garment categories from one feature extraction."""
+"""Score the registered BF four-category garment test, or verify an existing smoke receipt."""
 
 import argparse
 import csv
@@ -14,8 +14,8 @@ from pathlib import Path
 
 SCORER = "8ea08cab42b8de56fbbf11cc398561992cd3b8971b63a79f84ed1ef1edbb4b53"
 MASKS = "ee3896f75b25e485ee36ed4c0c9bcbb858bf8c6fe4211270c8e4ef45ae9b9c50"
-OFFICIAL_IDS = "d2b247371c5c7425b174288ef5c7827acb73d64ae4ab535d0f5819e686ae5066"
-COUNTS = {"bag": 4801, "dress": 2531, "outwear": 2832, "pants": 2531, "top": 5307}
+OFFICIAL_IDS = "aef964c447574f7bb3cc040933f78a824a3c71d8d979ebc49b82a55cd4c5fd0f"
+COUNTS = {"dress": 2531, "outwear": 2832, "pants": 2531, "top": 5307}
 OFFLINE_WEIGHTS = {
     "alexnet-owt-7be5be79.pth": "7be5be791159472b1fbf3c69796f7cb30dca7ad8466c2df70058c37116cdee02",
     "pt_inception-2015-12-05-6726825d.pth": "6726825d0af5f729cebd5821db510b11b1cfad8faad88a03f1befd49fb9129b2",
@@ -81,16 +81,24 @@ def read_records(args):
     keys = sorted(r["category"] + "/" + r["product_id"] for r in records)
     population = hashlib.sha256(("\n".join(keys) + "\n").encode()).hexdigest()
     if not args.smoke and (population != OFFICIAL_IDS or Counter(r["category"] for r in records) != COUNTS):
-        raise ValueError("Formal scoring requires the frozen 18,002 five-category BF test products")
+        raise ValueError("Formal scoring requires the frozen 13,201 four-category BF test products")
+    registration = json.loads((args.manifest.parent / "registration_four.json").read_text(encoding="utf-8"))
+    key = "smoke_test_four" if args.smoke else "test_four"
+    if registration["population_sha256"] != OFFICIAL_IDS or registration["sha256"][key] != sha(args.manifest):
+        raise ValueError("Scoring inputs differ from the frozen four-category registration")
     return records, population
 
 
 def input_signature(records):
     digest = hashlib.sha256()
+    generated = []
     for row in records:
         for key in ("gen_path", "photo_path", "sketch_path", "swatch_path"):
-            digest.update(bytes.fromhex(sha(row[key])))
-    return digest.hexdigest()
+            value = sha(row[key])
+            digest.update(bytes.fromhex(value))
+            if key == "gen_path":
+                generated.append(value)
+    return digest.hexdigest(), generated
 
 
 def extract_chunk(shared, args, records, models):
@@ -152,6 +160,7 @@ def run(args):
     records, population = read_records(args)
     root = args.output
     root.mkdir(parents=True, exist_ok=True)
+    registration_file = args.manifest.parent / "registration_four.json"
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("Requested CUDA scoring device is unavailable")
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -165,6 +174,7 @@ def run(args):
     if weights != OFFLINE_WEIGHTS:
         raise ValueError("Offline Inception/AlexNet checkpoint mismatch")
     protocol = {"model": args.model, "smoke": args.smoke, "manifest_sha256": sha(args.manifest),
+        "registration_four_sha256": sha(registration_file),
         "population_sha256": population, "source_image_root": str(args.images.resolve()),
         "mask_sha256": MASKS, "scorer_sha256": SCORER, "suite_score_sha256": sha(__file__),
         "weights_sha256": weights, "geometry_wh": [384, 512], "device": args.device,
@@ -177,13 +187,18 @@ def run(args):
         raise ValueError("Choose a separate score output for a changed protocol")
     if not protocol_path.exists():
         json_out(protocol_path, protocol)
+    registered_copy = root / "registration_four.json"
+    if not registered_copy.exists():
+        atomic(registered_copy, lambda tmp: tmp.write_bytes(registration_file.read_bytes()))
+    if sha(registered_copy) != protocol["registration_four_sha256"]:
+        raise ValueError("Stored four-category registration differs from the scoring registration")
     chunks = root / ".feature_chunks"
     chunks.mkdir(exist_ok=True)
     metadata, blocks_f, blocks_g, digests = [], [], [], []
     models = None
     for offset in range(0, len(records), CHUNK_SIZE):
         section = records[offset:offset + CHUNK_SIZE]
-        signature = input_signature(section)
+        signature, image_hashes = input_signature(section)
         digests.append(signature)
         cache = chunks / f"chunk-{offset:06d}.npz"
         if not cache.is_file():
@@ -198,6 +213,8 @@ def run(args):
                     raise ValueError(f"Score input changed for {cache.name}; use a new output directory")
                 scored = json.loads(saved["rows"].item())
                 f, g = saved["generated"], saved["real"]
+        for item, image_hash in zip(scored, image_hashes):
+            item["generated_sha256"] = image_hash
         metadata.extend(scored)
         blocks_f.append(f)
         blocks_g.append(g)
@@ -215,25 +232,46 @@ def run(args):
     del blocks_f, blocks_g, models
     def write_csv(path):
         with path.open("w", newline="", encoding="utf-8") as stream:
-            writer = csv.DictWriter(stream, fieldnames=["product_id", "category", "mask_source",
+            writer = csv.DictWriter(stream, fieldnames=["product_id", "category", "generated_sha256", "mask_source",
                         "mask_pixels", "output_mask_pixels", *shared.METRICS])
             writer.writeheader()
             writer.writerows(metadata)
     atomic(csv_path, write_csv)
     write_npz(feature_path, generated=f, real=g, category=np.asarray([r["category"] for r in metadata]),
               product_id=np.asarray([r["product_id"] for r in metadata]))
-    panels = {"five_categories": list(range(len(records))),
-              "four_garment_categories": [i for i, r in enumerate(metadata) if r["category"] != "bag"]}
-    result = {"model": args.model, "scope": "smoke" if args.smoke else "official_full_sets",
+    result = {"model": args.model, "scope": "smoke" if args.smoke else "official_four_garment_categories",
               "heldout": None, "input_content_sha256": input_hash, "protocol_sha256": sha(protocol_path),
               "features_sha256": sha(feature_path), "per_image_sha256": sha(csv_path),
-              "panels": {name: scores_for_panel(shared, args, metadata, f, g, ix)
-                         for name, ix in panels.items()}}
+              "panels": {"four_garment_categories": scores_for_panel(
+                  shared, args, metadata, f, g, list(range(len(records))))}}
     json_out(summary_path, result)
     print(summary_path, flush=True)
 
 
 def main():
+    if sys.argv[1:2] == ["--verify-smoke"]:
+        if len(sys.argv) != 3:
+            raise SystemExit("Usage: score.py --verify-smoke EXISTING_SCORE_DIRECTORY")
+        root = Path(sys.argv[2])
+        summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
+        protocol = json.loads((root / "protocol.json").read_text(encoding="utf-8"))
+        panels = summary["panels"]
+        if (summary["scope"] != "smoke" or not protocol["smoke"] or summary["model"] != protocol["model"] or
+                panels["four_garment_categories"]["counts_by_category"] != dict.fromkeys(COUNTS, 1) or
+                panels["four_garment_categories"]["n"] != 4):
+            raise ValueError("Unexpected registered smoke configuration or garment count")
+        if "five_categories" in panels and (
+                panels["five_categories"]["n"] != 5 or
+                panels["five_categories"]["counts_by_category"] != dict(dict.fromkeys(COUNTS, 1), bag=1)):
+            raise ValueError("Unexpected legacy five-example smoke receipt")
+        for name, key in (("protocol.json","protocol_sha256"), ("per_image.csv","per_image_sha256"),
+                          ("features.npz","features_sha256")):
+            if sha(root/name) != summary[key]:
+                raise ValueError("Smoke artifact checksum mismatch: " + name)
+        if "registration_four_sha256" in protocol and sha(root/"registration_four.json") != protocol["registration_four_sha256"]:
+            raise ValueError("Four-category smoke registration checksum mismatch")
+        print("Verified stored smoke artifacts:", root, flush=True)
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--images", type=Path, required=True)

@@ -17,8 +17,8 @@ from pathlib import Path, PurePosixPath
 
 MIB = 1024**2
 LIMIT = 512 * MIB
-PRODUCTS = "d2b247371c5c7425b174288ef5c7827acb73d64ae4ab535d0f5819e686ae5066"
-COUNTS = {"bag": 4801, "dress": 2531, "outwear": 2832, "pants": 2531, "top": 5307}
+PRODUCTS = "aef964c447574f7bb3cc040933f78a824a3c71d8d979ebc49b82a55cd4c5fd0f"
+COUNTS = {"dress": 2531, "outwear": 2832, "pants": 2531, "top": 5307}
 METRICS = ("tcf_lab", "contour_f1", "silhouette_iou", "lpips", "leak")
 MODELS = {
     "controlnet": ("BF-ControlNet-Sketch", "ControlNet (Sketch)",
@@ -106,15 +106,21 @@ def gather(run, model):
                   and p.stat().st_size)
     result["training"].extend(logs)
     base = "scores/"
-    files = [base + k for k in ("features.npz", "per_image.csv", "protocol.json", "summary.json")]
+    files = [base + k for k in ("features.npz", "per_image.csv", "protocol.json", "summary.json", "registration_four.json")]
     for name in files:
         require_file(run, name)
     summary = read_json(run / "scores/summary.json")
     protocol = read_json(run / "scores/protocol.json")
+    registered = read_json(run / "scores/registration_four.json")
+    require(registered["population_sha256"] == PRODUCTS and registered["four"] == COUNTS and
+            registered["source_four"] == "e08bbb272f77f351973320e4cde5bbee5828f9c37cacfb381835398ff66edb3c" and
+            registered["sha256"]["test_four"] == protocol["manifest_sha256"],
+            "Score manifest differs from the registered four-category conditions")
     require(summary["model"] == protocol["model"] == label and
-            summary["scope"] == "official_full_sets" and protocol["smoke"] is False and
+            summary["scope"] == "official_four_garment_categories" and protocol["smoke"] is False and
+            set(summary["panels"]) == {"four_garment_categories"} and
             protocol["population_sha256"] == PRODUCTS, "Score result is not the registered formal experiment")
-    hashed = {}
+    hashed = {base + "registration_four.json": protocol["registration_four_sha256"]}
     for name, key in (("features.npz", "features_sha256"), ("per_image.csv", "per_image_sha256"),
                       ("protocol.json", "protocol_sha256")):
         hashed[base + name] = summary[key]
@@ -124,25 +130,29 @@ def gather(run, model):
         rows = list(csv.DictReader(stream))
     keys = [r["category"] + "/" + r["product_id"] for r in rows]
     population = hashlib.sha256(("\n".join(sorted(keys)) + "\n").encode()).hexdigest()
-    require(population == PRODUCTS, "Per-image score IDs differ from the formal five-category test")
-    for panel, included in (("five_categories", COUNTS), ("four_garment_categories", {k: v for k, v in COUNTS.items() if k != "bag"})):
-        scores = summary["panels"][panel]
-        selected = [r for r in rows if r["category"] in included]
-        n = len(selected)
-        require(n == sum(included.values()) == scores["n"] == scores["fid_n"] == scores["kid_n"]
-                and scores["counts_by_category"] == included and math.isfinite(scores["fid"]) and
-                math.isfinite(scores["kid_unscaled"]), f"Incomplete distribution metrics for {panel}")
-        for metric in METRICS:
-            valid = [float(r[metric]) for r in selected if r[metric] != ""]
-            reported = scores["per_product_metrics"][metric]
-            require(all(map(math.isfinite, valid)) and len(valid) == reported["n"] and
-                    (math.isclose(math.fsum(valid)/len(valid), reported["mean"], rel_tol=1e-10, abs_tol=1e-12)
-                     if valid else reported["mean"] is None), f"Metric mismatch: {panel} / {metric}")
+    require(population == PRODUCTS, "Per-image score IDs differ from the registered four-category test")
+    scores = summary["panels"]["four_garment_categories"]
+    require(len(rows) == sum(COUNTS.values()) == scores["n"] == scores["fid_n"] == scores["kid_n"]
+            and scores["counts_by_category"] == COUNTS and math.isfinite(scores["fid"]) and
+            math.isfinite(scores["kid_unscaled"]), "Incomplete distribution metrics")
+    for metric in METRICS:
+        valid = [float(r[metric]) for r in rows if r[metric] != ""]
+        reported = scores["per_product_metrics"][metric]
+        require(all(map(math.isfinite, valid)) and len(valid) == reported["n"] and
+                (math.isclose(math.fsum(valid)/len(valid), reported["mean"], rel_tol=1e-10, abs_tol=1e-12)
+                 if valid else reported["mean"] is None), f"Metric mismatch: {metric}")
+    for key, row in zip(keys, rows):
+        digest = row["generated_sha256"]
+        require(len(digest) == 64 and all(c in "0123456789abcdef" for c in digest),
+                f"Missing scored PNG checksum: {key}")
+        hashed["images/" + key + ".png"] = digest
     actual = {p.relative_to(image_root).as_posix() for p in image_root.rglob("*.png")}
-    require(actual == {key + ".png" for key in keys}, "Generated image set differs from the 18,002 registered IDs")
+    require(actual == {key + ".png" for key in keys}, "Generated image set differs from the 13,201 registered IDs")
     if model in ("controlnet", "unicontrolnet"):
         name = "images/" + ("inference_protocol.json" if model == "controlnet" else "protocol.json")
         gen_protocol = read_json(require_file(run, name))
+        require(gen_protocol["manifest_sha256"] == protocol["manifest_sha256"],
+                "Rendering and scoring used different test manifests")
         files.append(name)
         if model == "controlnet":
             hashed["train/single/final/diffusion_pytorch_model.safetensors"] = gen_protocol["control_sha256"]
@@ -158,8 +168,11 @@ def gather(run, model):
             meta = read_json(require_file(run, receipt))
             fields = meta if model == "controlnet" else meta["inputs"]
             require(fields["category"] + "/" + str(fields["id"]) == key, f"Wrong render receipt: {key}")
-            hashed[name] = meta["image_sha256" if model == "controlnet" else "sha256"]
+            require(hashed[name] == meta["image_sha256" if model == "controlnet" else "sha256"],
+                    f"Generated image receipt differs from scored image: {key}")
             if model == "t2iadapter":
+                require(fields["manifest"] == protocol["manifest_sha256"],
+                        f"Rendering and scoring used different test manifests: {key}")
                 for branch in ("sketch", "style"):
                     weight = f"train/{branch}/adapter-final.pt"
                     digest = fields[branch + "_checkpoint"]

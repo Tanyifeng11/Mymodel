@@ -188,13 +188,16 @@ def uni_ready(model_state):
     return model_state["uni_sha256"] == UNI_SHA
 
 
-def validated_smoke(model, record):
+def validated_smoke(model, record, four_only=False):
     where = Path(record["smoke_root"]) / "scores/summary.json"
     try:
         summary = load(where)
         panels = summary["panels"]
-        return (summary["model"] == LABELS[model] and summary["scope"] == "smoke"
-                and panels["five_categories"]["n"] == 5 and panels["four_garment_categories"]["n"] == 4)
+        if summary["model"] != LABELS[model] or summary["scope"] != "smoke":
+            return False
+        sizes = {key: panel["n"] for key, panel in panels.items()}
+        four = {"four_garment_categories": 4}
+        return sizes == four or (not four_only and sizes == dict(four, five_categories=5))
     except (OSError, KeyError, ValueError):
         return False
 
@@ -213,6 +216,8 @@ def candidate(data, model, queue, history):
                     continue
                 if not validated_smoke(model, record) and item.get("retry") != stage:
                     return None, "SMOKE_RECEIPT_MISSING", stage
+                if record.get("verified_before_four") == item["revision"] and item.get("retry") != stage:
+                    continue
                 if record["revision"] != item["revision"] and "compatible_with" not in record:
                     changed = checked("git", "-C", HERE, "diff", "--name-only", record["revision"],
                                       item["revision"], "--", model, "score.py",
@@ -233,17 +238,17 @@ def candidate(data, model, queue, history):
     return None, "FINISHED", "archive"
 
 
-def job_command(model, stage, suite, render_gpus):
+def job_command(model, stage, suite, render_gpus, train_gpus=2):
     worker = lambda *args: command("bash", suite/"run.sh", model, *args)
     pair = lambda *args: command("bash", suite/"paired_train.sh", model, *args)
     if stage == "smoke":
         if model != "controlnet":
-            return pair("smoke"), 2, 3
+            return pair("smoke"), train_gpus, 3
         return " && ".join([worker("smoke-train", "single", 1), worker("smoke-train","single",2),
-                            worker("smoke-render"), worker("smoke-score")]), 2, 3
+                            worker("smoke-render"), worker("smoke-score")]), train_gpus, 3
     if stage.startswith("train"):
         end = TARGETS[model][int(stage[5:])-1]
-        return (worker("train","single",end) if model == "controlnet" else pair("formal",end)), 2, 72
+        return (worker("train","single",end) if model == "controlnet" else pair("formal",end)), train_gpus, 72
     if stage == "render":
         # One allocation, disjoint rank-strided manifest slices, no Slurm array.
         script = '\n'.join(['set -euo pipefail', 'IFS=, read -ra gpu <<< "${CUDA_VISIBLE_DEVICES:?}"',
@@ -260,10 +265,48 @@ def job_command(model, stage, suite, render_gpus):
     return f"if test -d {target}; then {archive} verify {target}; else {archive} pack {model}; fi", 0, 12
 
 
+def free_training_gpus(partition, gres_type):
+    nodes = {}
+    for line in checked("scontrol", "show", "nodes", "-o").splitlines():
+        fields = dict(word.split("=", 1) for word in line.split() if "=" in word)
+        if partition not in fields.get("Partitions", "").split(","):
+            continue
+        if fields.get("State", "").split("+")[0] not in {"IDLE", "MIXED", "ALLOCATED"} or any(
+                flag in fields.get("State", "") for flag in ("DRAIN", "FAIL", "DOWN", "NOT_RESPONDING", "RESERVED", "MAINT")):
+            continue
+        if gres_type and "gpu:"+gres_type.lower()+":" not in fields.get("Gres", "").lower():
+            continue
+        def gpu_count(field):
+            values = dict(x.split("=", 1) for x in fields.get(field, "").split(",") if "=" in x)
+            return int(values.get("gres/gpu", 0))
+        cards = gpu_count("CfgTRES") - gpu_count("AllocTRES")
+        cpus = int(fields["CPUTot"]) - int(fields["CPUAlloc"])
+        mib = int(fields["RealMemory"]) - int(fields["AllocMem"])
+        nodes[fields["NodeName"]] = max(0, min(cards, cpus // 4, mib // (32*1024)))
+    return nodes
+
+
 def start_one(args, path, data, model, stage):
     item = data["models"][model]
     suite = worktree(model, item["revision"])
-    wrap, gpus, hours = job_command(model, stage, suite, args.render_gpus)
+    available = {}
+    account_allocations = []
+    train_gpus = 2
+    if stage.startswith("train"):
+        available = free_training_gpus(args.partition, args.gres_type)
+        for line in checked("squeue", "-h", "-t", "RUNNING,COMPLETING,CONFIGURING", "-p", args.partition,
+                            "-u", getpass.getuser(), "-o", "%b").splitlines():
+            counts = re.findall(r"(?:^|,)\s*(?:gres:)?gpu:(?:[^,:]+:)?(\d+)(?=,|$)", line.strip())
+            if not counts and line.strip().lower() not in {"(null)", "n/a", "none", ""}:
+                raise ValueError("Cannot determine GPUs for the active allocation: "+line)
+            account_allocations.append(sum(map(int, counts)))
+        train_gpus = 4 if max(available.values(), default=0) >= 4 else 2
+        if len(account_allocations) < 2 and 8-sum(account_allocations) < train_gpus:
+            train_gpus = 2
+        # ControlNet keeps the distributed layout in its checkpoint identity.
+        if model == "controlnet":
+            train_gpus = item.get("control_train_gpus", train_gpus)
+    wrap, gpus, hours = job_command(model, stage, suite, args.render_gpus, train_gpus)
     if stage == "render":
         hours = args.render_hours
     run = root_for(model) / RUN
@@ -272,9 +315,18 @@ def start_one(args, path, data, model, stage):
     token = uuid.uuid4().hex[:10]
     name = f"bf3-{model[:3]}-{stage}-{token}"
     env = ["ALL", "BF_SUITE="+str(suite), "BF_TRAIN_GPUS="+(
-                "2" if model=="controlnet" and (stage.startswith("train") or stage=="smoke") else "1")]
+                str(train_gpus) if model=="controlnet" and (stage.startswith("train") or stage=="smoke") else "1")]
     entry = {"name": name, "id": None, "revision": item["revision"],
              "submitted": now(), "state": "SUBMITTING", "source":"controller"}
+    if stage.startswith("train"):
+        entry.update(train_gpus=gpus, free_node_capacity=available, active_account_allocations=account_allocations)
+        if gpus == 4:
+            smoke_dir = run/"topology-checks"/(item["revision"][:12]+"-4g")
+            if not validated_smoke(model, {"smoke_root": str(smoke_dir)}, four_only=True):
+                smoke, _, _ = job_command(model, "smoke", suite, args.render_gpus, gpus)
+                env.append("BF_SMOKE_ROOT="+str(smoke_dir))
+                wrap = smoke + " && " + wrap
+                entry["four_gpu_validation"] = str(smoke_dir)
     if stage == "smoke":
         entry["smoke_root"] = str(run/"smoke-attempts"/(item["revision"][:12]+"-"+token))
         env.append("BF_SMOKE_ROOT="+entry["smoke_root"])
@@ -311,6 +363,8 @@ def start_one(args, path, data, model, stage):
     jid = proc.stdout.strip().split(";")[0]
     if jid.isdigit():
         entry.update(id=jid, state="SUBMITTED")
+        if model == "controlnet" and stage.startswith("train"):
+            item["control_train_gpus"] = gpus
         item.pop("retry", None)
         item.pop("deferred", None)
         data["generation"] += 1
@@ -322,6 +376,33 @@ def start_one(args, path, data, model, stage):
 
 
 def request_retry(args, data, queue, history):
+    if args.adopt_four:
+        updated = revision(args.revision or "HEAD")
+        manifest_dir = root_for("controlnet")/"manifests"
+        registration = load(manifest_dir/"registration_four.json")
+        recorded = registration["sha256"]
+        for name in ("test_four", "smoke_test_four"):
+            actual = hashlib.sha256((manifest_dir/(name+".jsonl")).read_bytes()).hexdigest()
+            if actual != recorded[name]:
+                raise ValueError("Unregistered four-category manifest: "+name)
+        if data.get("four_category_revision") != updated:
+            for model, item in data["models"].items():
+                record = stage_record(item, "smoke")
+                if not record or status_of(record, queue, history) != "COMPLETED" or not validated_smoke(model, record):
+                    raise ValueError("Missing completed pre-transition GPU validation for "+model)
+                if any(item["jobs"].get(s) for s in ("render", "score", "archive")):
+                    raise ValueError("A previous formal evaluation is already registered for "+model)
+                if any((root_for(model)/RUN/"images").glob("*/*.png")):
+                    raise ValueError("Formal render directory contains earlier outputs for "+model)
+                item.setdefault("revision_history", []).append({"from":item["revision"], "to":updated,
+                            "reason":"four garment categories and adaptive training GPUs", "time":now()})
+                item["revision"] = updated
+                record["verified_before_four"] = updated
+                first = stage_record(item, "train1")
+                if first and status_of(first, queue, history) == "CANCELLED" and first["id"] in {"128227", "128228"}:
+                    item["retry"] = "train1"
+            data["four_category_revision"] = updated
+        args.adopt_four = False
     if args.update_unstarted:
         model = args.update_unstarted
         item = data["models"][model]
@@ -367,6 +448,8 @@ def tick(args, path):
             matches[0].update(state="SUBMIT_REJECTED", error="Operator confirmed no allocation "+now())
             args.confirm_not_submitted = None
         request_retry(args, data, queue, history)
+        if not args.status and not data.get("four_category_revision"):
+            raise ValueError("Enroll the four-garment evaluation with --adopt-four before scheduling")
         choices, statuses = [], {}
         for model in DIRS:
             item = data["models"][model]
@@ -428,6 +511,7 @@ def main():
     repair.add_argument("--retry", choices=DIRS, help="Retry a confirmed failed stage on its frozen revision")
     repair.add_argument("--repair-smoke", choices=DIRS, help="Validate revised code in a fresh smoke directory")
     repair.add_argument("--update-unstarted", choices=DIRS, help="Pin an unsubmitted model to an explicit revised commit")
+    repair.add_argument("--adopt-four", action="store_true", help="Enroll future stages in the four-category protocol")
     p.add_argument("--confirm-not-submitted", metavar="EXACT_JOB_NAME",
                    help="Resolve an ambiguous submission ONLY after operator verification it never ran")
     p.add_argument("--partition", default="gpu")
@@ -438,7 +522,7 @@ def main():
     args = p.parse_args()
     if not 180 <= args.interval <= 300:
         p.error("--interval must be between 180 and 300 seconds")
-    if args.status and (args.retry or args.repair_smoke or args.update_unstarted or args.confirm_not_submitted):
+    if args.status and (args.retry or args.repair_smoke or args.update_unstarted or args.adopt_four or args.confirm_not_submitted):
         p.error("Use --once for state repairs")
     path = root_for("controlnet") / RUN / "workflow-state.json"
     while True:

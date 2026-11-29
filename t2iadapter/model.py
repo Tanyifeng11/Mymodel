@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import signal
 import tempfile
@@ -245,15 +246,35 @@ def requested_stop(device, world):
     return bool(flag.item())
 
 
+def topology(recipe):
+    return {key: recipe[key] for key in ("world", "microbatch", "accumulation")}
+
+
 def resume_state(path, recipe, module, optimizer):
+    current = topology(recipe)
     if not path.exists():
-        return 0
+        return 0, [dict(from_update=0, **current)], "global_micro"
     state = torch.load(path, map_location="cpu", weights_only=True)
-    if state["recipe"] != recipe:
-        raise ValueError("Run setup differs from latest.pt. Use the matching run or a separate output directory.")
+    previous = state["recipe"]
+    mutable = {"world", "accumulation"}
+    if ({k: v for k, v in previous.items() if k not in mutable} !=
+            {k: v for k, v in recipe.items() if k not in mutable} or
+            math.prod(topology(previous).values()) != math.prod(current.values())):
+        raise ValueError("Training recipe differs from latest.pt beyond worker count and accumulation")
+    # Pre-migration one-worker runs drew noise with (local_micro, 0), exactly the global layout.
+    layout = state.get("rng_layout", "global_micro" if previous["world"] == 1 else "legacy_rank")
+    if layout == "legacy_rank" and previous["world"] != current["world"]:
+        raise ValueError("Pre-migration multiworker checkpoint requires its original worker count")
+    if layout not in ("legacy_rank", "global_micro"):
+        raise ValueError("Unknown checkpoint RNG layout")
     module.load_state_dict(state["adapter"])
     optimizer.load_state_dict(state["optimizer"])
-    return state["update"]
+    history = state.get("topology_history", [dict(from_update=0, **topology(previous))])
+    step = state["update"]
+    if topology(previous) != current and step < recipe["updates"]:
+        history = [item for item in history if item["from_update"] < step]
+        history.append(dict(from_update=step, **current))
+    return step, history, layout
 
 
 def train(args, device, world, rank):
@@ -266,7 +287,7 @@ def train(args, device, world, rank):
     initial = weight_file(args.weights, args.branch)
     load_initial(module, initial)
     module.train().to(device)
-    model = DistributedDataParallel(module, device_ids=[device.index]) if world > 1 else module
+    model = DistributedDataParallel(module, device_ids=[device.index] if device.type == "cuda" else None) if world > 1 else module
     optimizer = torch.optim.AdamW(module.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     recipe = dict(branch=args.branch, source=UPSTREAM, initial_sha256=WEIGHTS[args.branch][1],
                   backbone=str(Path(args.base).resolve()), clip=str(Path(args.clip).resolve()) if args.branch == "style" else None,
@@ -276,9 +297,11 @@ def train(args, device, world, rank):
                   clip_vision_fp16_sha256=CLIP_VISION_FP16_SHA if args.branch == "style" else None)
     args.output.mkdir(parents=True, exist_ok=True)
     latest = args.output / "latest.pt"
-    completed = resume_state(latest, recipe, module, optimizer)
+    completed, history, layout = resume_state(latest, recipe, module, optimizer)
+    if completed == args.updates and (args.output / "adapter-final.pt").is_file():
+        return 0
     if rank == 0:
-        save_json(args.output / "training.json", recipe)
+        save_json(args.output / "training.json", dict(recipe, topology_history=history, rng_layout=layout))
     until = min(args.updates, args.stop_after if args.stop_after is not None else args.updates)
     while completed < until:
         optimizer.zero_grad(set_to_none=True)
@@ -286,7 +309,8 @@ def train(args, device, world, rank):
         for micro in range(args.grad_accum):
             offset = completed * 8 + (micro * world + rank) * args.batch_size
             batch = order.batch(offset, args.batch_size)
-            rng = torch.Generator(device=device).manual_seed(seeded(args.seed, args.branch, completed, micro, rank))
+            noise_micro, noise_rank = (micro * world + rank, 0) if layout == "global_micro" else (micro, rank)
+            rng = torch.Generator(device=device).manual_seed(seeded(args.seed, args.branch, completed, noise_micro, noise_rank))
             sync = model.no_sync() if world > 1 and micro + 1 < args.grad_accum else nullcontext()
             with sync:
                 loss = diffusion_loss(backbone, model, args.branch, batch, rng)
@@ -305,7 +329,8 @@ def train(args, device, world, rank):
                 print(json.dumps(dict(update=completed, loss=mean.item(), grad_norm=norm.item())), flush=True)
         if completed % args.save_every == 0 or completed == until or stop:
             if rank == 0:
-                payload = dict(update=completed, recipe=recipe, adapter=module.state_dict(), optimizer=optimizer.state_dict())
+                payload = dict(update=completed, recipe=recipe, adapter=module.state_dict(), optimizer=optimizer.state_dict(),
+                               topology_history=history, rng_layout=layout)
                 atomic(latest, lambda p: torch.save(payload, p))
                 save_json(args.output / "progress.json", dict(branch=args.branch, update=completed, updates=args.updates))
             if world > 1:

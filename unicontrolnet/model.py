@@ -7,11 +7,15 @@ import os
 import random
 import sys
 import uuid
+from contextlib import nullcontext
+from itertools import islice
 from pathlib import Path
 
 import numpy as np
 import torch
+import torch.distributed as dist
 from PIL import Image, ImageOps
+from torch.nn.parallel import DistributedDataParallel
 
 
 REVISION = "4da003c334786c5c4edc1e369b724e0aa84f390a"
@@ -225,8 +229,6 @@ class SwatchEncoder:
 def common_config(args):
     if not torch.cuda.is_available():
         raise RuntimeError("Uni-ControlNet requires a CUDA worker.")
-    if int(os.environ.get("WORLD_SIZE", "1")) != 1:
-        raise ValueError("One process per training branch or render shard; assign one visible GPU.")
     if file_hash(args.weights) != RELEASE_SHA:
         raise ValueError("Unexpected released weights. Expected shihaozhao/uni-controlnet/uni.ckpt.")
     if args.precision == "bf16" and not torch.cuda.is_bf16_supported():
@@ -263,23 +265,57 @@ def training_inputs(model, branch, batch, encoder, source_polarity):
                                 global_conditions=glob), "jpg")
 
 
+def compatible_training(previous, current):
+    # A topology change may repartition a batch, never change examples per update or the model/data recipe.
+    topology_keys = {"world", "grad_accum", "topology_history", "rng_layout"}
+    return (previous.get("world", 1) * previous["grad_accum"] == current["world"] * current["grad_accum"] and
+            {k: v for k, v in previous.items() if k not in topology_keys} ==
+            {k: v for k, v in current.items() if k not in topology_keys})
+
+
+def rank_batches(length, batch_size, seed, start_step, stop_step, rank, world):
+    micros = 8 // batch_size
+    stream = epoch_batches(length, batch_size, seed, start_step * micros, stop_step * micros)
+    return islice(stream, rank, None, world)
+
+
+def seed_micro(seed, branch, step, micro):
+    key = f"{seed}/{branch}/{step}/{micro}".encode()
+    value = int.from_bytes(hashlib.sha256(key).digest()[:8], "big") % (2**63 - 1)
+    random.seed(value)
+    torch.default_generator.manual_seed(value)
+    torch.cuda.manual_seed(value)
+
+
 def train(args):
     import fcntl
+    world, rank = int(os.getenv("WORLD_SIZE", "1")), int(os.getenv("RANK", "0"))
+    if args.batch_size * args.grad_accum * world != 8:
+        raise ValueError("Per-branch microbatch × accumulation × workers must equal 8")
     rows = records(args.manifest, training=True)
     steps = args.updates or STEPS[args.branch]
     config = common_config(args)
     config.update(mode="train", branch=args.branch, updates=steps, seed=args.seed,
                   batch_size=args.batch_size, grad_accum=args.grad_accum, lr=args.lr,
-                  text_dropout=0.5, condition_dropout=0.5, n=len(rows))
-    pin(args.output, config)
-    lock = (args.output / "train.lock").open("a")
-    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                  text_dropout=0.5, condition_dropout=0.5, n=len(rows), world=world)
+    args.output.mkdir(parents=True, exist_ok=True)
+    if rank == 0:
+        lock = (args.output / "train.lock").open("a")
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if world > 1:
+        dist.barrier()
+    protocol_path = args.output / "protocol.json"
+    if protocol_path.exists() and not compatible_training(json.loads(protocol_path.read_text(encoding="utf8")), config):
+        raise ValueError("Different model, training data or optimizer recipe at this output")
     final = args.output / "adapter.pt"
     if final.exists():
-        finished = load_torch(final)
-        if finished["protocol"] != config or finished["step"] != steps:
-            raise ValueError(f"Incompatible final weights at {final}")
-        print(f"Already complete: {final}", flush=True)
+        if rank == 0:
+            finished = load_torch(final)
+            if not compatible_training(finished["protocol"], config) or finished["step"] != steps:
+                raise ValueError(f"Incompatible final weights at {final}")
+            print(f"Already complete: {final}", flush=True)
+        if world > 1:
+            dist.barrier()
         return
     random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -287,51 +323,88 @@ def train(args):
     model = load_generator(args, args.branch)
     adapter = getattr(model, args.branch + "_adapter")
     adapter.train().requires_grad_(True)
+    device = next(adapter.parameters()).device
     opt = torch.optim.AdamW(adapter.parameters(), lr=args.lr, foreach=False)
     encoder = SwatchEncoder(args) if args.branch == "global" else None
     step = 0
+    history = []
+    layout = "global_micro"
     checkpoint = args.output / "checkpoints" / "latest.pt"
     if checkpoint.exists():
         resume = load_torch(checkpoint)
-        if resume["protocol"] != config:
+        if not compatible_training(resume["protocol"], config):
             raise ValueError("Training checkpoint protocol mismatch")
         adapter.load_state_dict(resume["adapter"], strict=True)
         opt.load_state_dict(resume["optimizer"])
-        random.setstate(resume["python_rng"])
-        torch.set_rng_state(resume["cpu_rng"])
-        torch.cuda.set_rng_state(resume["gpu_rng"])
+        layout = resume.get("rng_layout", "legacy_single")
+        if layout == "legacy_single":
+            if world != 1:
+                raise ValueError("This pre-migration partial Uni checkpoint uses a legacy single-worker random stream")
+            random.setstate(resume["python_rng"])
+            torch.set_rng_state(resume["cpu_rng"])
+            torch.cuda.set_rng_state(resume["gpu_rng"])
+        elif layout != "global_micro":
+            raise ValueError("Unknown checkpoint RNG layout")
+        old = resume["protocol"]
+        history = old.get("topology_history", [dict(from_update=0, world=old.get("world", 1), accumulation=old["grad_accum"])])
         step = resume["step"]
         del resume
-    batches = epoch_batches(len(rows), args.batch_size, args.seed,
-                            step * args.grad_accum, steps * args.grad_accum)
+    if not history or (world, args.grad_accum) != (history[-1]["world"], history[-1]["accumulation"]):
+        history = [s for s in history if s["from_update"] < step]
+        history.append(dict(from_update=step, world=world, accumulation=args.grad_accum))
+    config.update(topology_history=history, rng_layout=layout)
+    if rank == 0:
+        save(protocol_path, lambda p: p.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf8"))
+    branch_model = adapter
+    if world > 1:
+        branch_model = DistributedDataParallel(adapter, device_ids=[device.index] if device.type == "cuda" else None,
+                                              gradient_as_bucket_view=True, find_unused_parameters=True)
+        setattr(model, args.branch + "_adapter", branch_model)
+    batches = rank_batches(len(rows), args.batch_size, args.seed, step, steps, rank, world)
+    if args.stop_after is not None and step >= args.stop_after and step < steps:
+        return
     while step < steps:
         opt.zero_grad(set_to_none=True)
-        total = torch.zeros((), device="cuda")
-        for _ in range(args.grad_accum):
+        total = torch.zeros((), device=device)
+        for micro in range(args.grad_accum):
+            if layout == "global_micro":
+                seed_micro(args.seed, args.branch, step, micro * world + rank)
             batch = [rows[j] for j in next(batches)]
             z, cond = training_inputs(model, args.branch, batch, encoder, args.sketch_polarity)
-            with autocast(args):
-                loss, _ = model(z, cond)
-            (loss / args.grad_accum).backward()
+            sync = branch_model.no_sync() if world > 1 and micro + 1 < args.grad_accum else nullcontext()
+            with sync:
+                with autocast(args):
+                    loss, _ = model(z, cond)
+                (loss / args.grad_accum).backward()
             total += loss.detach().float()
+        if world > 1:
+            dist.all_reduce(total)
+            total /= world
         norm = torch.nn.utils.clip_grad_norm_(adapter.parameters(), float("inf"),
                                              error_if_nonfinite=True)
         if not torch.isfinite(total) or (step == 0 and norm.item() == 0):
             raise RuntimeError("Nonfinite loss or missing adapter gradient")
         opt.step()
         step += 1
-        if step == 1 or step % 25 == 0 or step == steps:
+        if rank == 0 and (step == 1 or step % 25 == 0 or step == steps):
             print(json.dumps(dict(branch=args.branch, step=step, loss=total.item()/args.grad_accum,
                                   gradient_norm=norm.item())), flush=True)
         if step % args.save_every == 0 or step == steps or step == args.stop_after:
-            packet = dict(protocol=config, step=step, adapter=adapter.state_dict(),
-                          optimizer=opt.state_dict(), python_rng=random.getstate(),
-                          cpu_rng=torch.get_rng_state(), gpu_rng=torch.cuda.get_rng_state())
-            save(checkpoint, lambda path: torch.save(packet, path))
+            if rank == 0:
+                packet = dict(protocol=config, step=step, adapter=adapter.state_dict(),
+                              optimizer=opt.state_dict(), rng_layout=layout)
+                if layout == "legacy_single":
+                    packet.update(python_rng=random.getstate(), cpu_rng=torch.get_rng_state(),
+                                  gpu_rng=torch.cuda.get_rng_state())
+                save(checkpoint, lambda path: torch.save(packet, path))
+            if world > 1:
+                dist.barrier()
         if step == args.stop_after and step < steps:
             return
-    save(final, lambda path: torch.save(dict(protocol=config, step=steps,
-                                            adapter=adapter.state_dict()), path))
+    if rank == 0:
+        save(final, lambda path: torch.save(dict(protocol=config, step=steps, adapter=adapter.state_dict()), path))
+    if world > 1:
+        dist.barrier()
 
 
 def load_adapter(model, path, branch, cfg):
@@ -433,7 +506,17 @@ def main():
         value = getattr(args, name, None)
         if value is not None and value < 1:
             parser.error(f"{name} must be positive")
-    (train if args.action == "train" else infer)(args)
+    workers = int(os.getenv("WORLD_SIZE", "1"))
+    if args.action == "infer" and workers > 1:
+        parser.error("Use independent output shards for inference")
+    if workers > 1:
+        torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+        dist.init_process_group("nccl")
+    try:
+        (train if args.action == "train" else infer)(args)
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":
