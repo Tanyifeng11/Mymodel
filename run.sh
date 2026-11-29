@@ -39,7 +39,7 @@ case "$model" in
         train_stop=--until
         budget=28365 ;;
     unicontrolnet)
-        common=(--upstream "$root/upstream" --weights "$root/weights/uni.ckpt" --clip "$clip")
+        common=(--upstream "$root/upstream" --weights "$root/weights/uni.ckpt" --clip "$clip" --base "$base")
         train_args=(--branch "$branch")
         if [[ "$branch" == local ]]; then budget=14183; else budget=14182; fi ;;
     t2iadapter)

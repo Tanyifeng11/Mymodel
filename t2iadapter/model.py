@@ -25,6 +25,7 @@ WEIGHTS = {
     "style": ("t2iadapter_style_sd14v1.pth", "b41febaddb32c4338272b9ad78b7d2b2584749ca5750d6b1d972766eb2fb731b"),
 }
 UPSTREAM = "16bba674b472121d5a86e3ed6b935f91d516bc74"
+CLIP_VISION_FP16_SHA = "a6e8ef2b951b17987895f3043b8227087bc351add6efa6ee9df70777951d61fb"
 STOP = False
 
 
@@ -102,6 +103,20 @@ def load_initial(module, path):
     module.load_state_dict(weights, strict=True)
 
 
+def verify_vision(vision):
+    # Different checkpoints may contain CLIP text and projection weights too.
+    # Compare only the vision tensors consumed by the published StyleAdapter.
+    sha = hashlib.sha256()
+    state = vision.state_dict()
+    keys = sorted(k for k in state if k.startswith("vision_model.") and k != "vision_model.embeddings.position_ids")
+    for key in keys:
+        sha.update(key.encode() + b"\0")
+        weight = state[key].to(torch.float16).contiguous().view(torch.uint8)
+        sha.update(weight.numpy().data)
+    if sha.hexdigest() != CLIP_VISION_FP16_SHA:
+        raise ValueError(f"CLIP vision weights differ from official OpenAI ViT-L/14: {sha.hexdigest()}")
+
+
 @contextmanager
 def injected(unet, features):
     # The original LDM adds to input_blocks 2,5,8,11 BEFORE storing each skip.
@@ -146,9 +161,11 @@ class Backbone:
             if not clip:
                 raise ValueError("Pass --clip pointing to openai/clip-vit-large-patch14")
             self.processor = CLIPImageProcessor.from_pretrained(clip, **common)
-            self.vision = CLIPVisionModel.from_pretrained(clip, torch_dtype=self.dtype, **common)
-            if self.vision.config.hidden_size != 1024 or self.vision.config.patch_size != 14:
+            self.vision = CLIPVisionModel.from_pretrained(clip, torch_dtype=torch.float32, **common)
+            if (self.vision.config.hidden_size, self.vision.config.patch_size, self.vision.config.image_size) != (1024, 14, 224):
                 raise ValueError("StyleAdapter expects CLIP ViT-L/14 (1024-wide hidden tokens)")
+            verify_vision(self.vision)
+            self.vision.to(self.dtype)
             modules.append(self.vision)
         for model in modules:
             model.requires_grad_(False).eval().to(device)
@@ -255,7 +272,8 @@ def train(args, device, world, rank):
                   backbone=str(Path(args.base).resolve()), clip=str(Path(args.clip).resolve()) if args.branch == "style" else None,
                   manifest_sha256=digest(args.manifest), training_products=len(rows), width=SIZE[0], height=SIZE[1],
                   seed=args.seed, updates=args.updates, world=world, microbatch=args.batch_size,
-                  accumulation=args.grad_accum, lr=args.lr, weight_decay=args.weight_decay, precision=str(backbone.dtype))
+                  accumulation=args.grad_accum, lr=args.lr, weight_decay=args.weight_decay, precision=str(backbone.dtype),
+                  clip_vision_fp16_sha256=CLIP_VISION_FP16_SHA if args.branch == "style" else None)
     args.output.mkdir(parents=True, exist_ok=True)
     latest = args.output / "latest.pt"
     completed = resume_state(latest, recipe, module, optimizer)

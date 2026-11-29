@@ -134,6 +134,13 @@ def upstream_config(args, mode):
     from omegaconf import OmegaConf
     from ldm.modules.diffusionmodules import util
     from torch.utils.checkpoint import checkpoint
+    try:
+        from pytorch_lightning.utilities.distributed import rank_zero_only
+    except ModuleNotFoundError as exc:
+        if exc.name != "pytorch_lightning.utilities.distributed":
+            raise
+        from pytorch_lightning.utilities import rank_zero
+        sys.modules["pytorch_lightning.utilities.distributed"] = rank_zero
 
     # The original custom autograd function differentiates every UNet parameter
     # even when frozen. Non-reentrant rematerialization retains adapter gradients.
@@ -144,7 +151,12 @@ def upstream_config(args, mode):
 
     util.checkpoint = rematerialize
     config = OmegaConf.load(args.upstream / "configs" / f"{mode}_v15.yaml")
-    config.model.params.cond_stage_config.params = {"version": str(args.clip.resolve())}
+    text_root = args.base if args.base is not None else args.clip
+    tokenizer = text_root / "tokenizer" if args.base is not None else text_root
+    text_config = text_root / "text_encoder" if args.base is not None else text_root
+    config.model.params.cond_stage_config.target = "bf_text.FrozenText"
+    config.model.params.cond_stage_config.params = {"tokenizer": str(tokenizer.resolve()),
+                                                   "config": str(text_config.resolve())}
     return config
 
 
@@ -176,12 +188,26 @@ def load_generator(args, mode):
 
 
 class SwatchEncoder:
-    def __init__(self, path):
-        from transformers import AutoProcessor, CLIPVisionModelWithProjection
-        self.processor = AutoProcessor.from_pretrained(str(path), local_files_only=True)
-        self.model = CLIPVisionModelWithProjection.from_pretrained(
-            str(path), local_files_only=True
-        ).cuda().eval().requires_grad_(False)
+    def __init__(self, args):
+        from transformers import CLIPVisionModelWithProjection
+        try:
+            from transformers import CLIPImageProcessor as Processor
+        except ImportError:
+            from transformers import CLIPFeatureExtractor as Processor
+        processor_dir = args.processor or args.clip
+        if args.processor is None and not (processor_dir / "preprocessor_config.json").exists() and args.base:
+            processor_dir = args.base / "feature_extractor"
+        self.processor = Processor.from_pretrained(str(processor_dir), local_files_only=True)
+        self.model, info = CLIPVisionModelWithProjection.from_pretrained(
+            str(args.clip), local_files_only=True, output_loading_info=True
+        )
+        missing = [key for key in info["missing_keys"] if not key.endswith("position_ids")]
+        if missing or info.get("mismatched_keys"):
+            raise ValueError(f"Incomplete CLIP vision/projection weights: {missing}, {info.get('mismatched_keys')}")
+        self.model.cuda().eval().requires_grad_(False)
+        cfg = self.model.config
+        if (cfg.hidden_size, cfg.num_hidden_layers, cfg.patch_size, cfg.projection_dim) != (1024, 24, 14, 768):
+            raise ValueError("Expected the OpenAI CLIP ViT-L/14 visual encoder, projection 768.")
 
     @torch.no_grad()
     def __call__(self, files):
@@ -201,6 +227,8 @@ def common_config(args):
     if args.precision == "bf16" and not torch.cuda.is_bf16_supported():
         raise RuntimeError("Selected GPU does not support bf16; use --precision fp32.")
     return dict(upstream=REVISION, release_sha256=RELEASE_SHA, clip_path=str(args.clip.resolve()),
+                text_base=str(args.base.resolve()) if args.base is not None else str(args.clip.resolve()),
+                processor=str(args.processor.resolve()) if args.processor is not None else "clip-or-sd-feature-extractor",
                 manifest_sha256=file_hash(args.manifest), size_wh=list(SIZE),
                 sketch_polarity=args.sketch_polarity, precision=args.precision)
 
@@ -255,7 +283,7 @@ def train(args):
     adapter = getattr(model, args.branch + "_adapter")
     adapter.train().requires_grad_(True)
     opt = torch.optim.AdamW(adapter.parameters(), lr=args.lr, foreach=False)
-    encoder = SwatchEncoder(args.clip) if args.branch == "global" else None
+    encoder = SwatchEncoder(args) if args.branch == "global" else None
     step = 0
     checkpoint = args.output / "checkpoints" / "latest.pt"
     if checkpoint.exists():
@@ -329,7 +357,7 @@ def infer(args):
     right = load_adapter(model, args.global_checkpoint, "global", config)
     if left["manifest_sha256"] != right["manifest_sha256"]:
         raise ValueError("Adapters were trained against different training manifests")
-    encoder = SwatchEncoder(args.clip)
+    encoder = SwatchEncoder(args)
     from models.ddim_hacked import DDIMSampler
     sampler = DDIMSampler(model)
     unconditional_text = model.get_learned_conditioning([args.negative_prompt])
@@ -372,6 +400,11 @@ def main():
         for name in ("upstream", "weights", "clip"):
             default = os.environ.get("BF_UNI_" + name.upper())
             sub.add_argument("--" + name, type=Path, default=default, required=not default)
+        sub.add_argument("--base", type=Path, default=os.environ.get("BF_UNI_BASE"),
+                         help="Optional SD1.5 Diffusers folder with tokenizer/ and text_encoder/. "
+                              "The official Uni release supplies the frozen model weights.")
+        sub.add_argument("--processor", type=Path, default=os.environ.get("BF_UNI_PROCESSOR"),
+                         help="Optional folder holding the OpenAI CLIP image processor configuration")
         sub.add_argument("--sketch-polarity", choices=["dark-on-light","light-on-dark"],
                          default="dark-on-light")
         sub.add_argument("--precision", choices=["bf16","fp32"], default="bf16")
