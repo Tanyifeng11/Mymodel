@@ -1,0 +1,403 @@
+"""Fine-tune the two official Uni-ControlNet SD1.5 adapters on BF-Fashion."""
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import sys
+import uuid
+from pathlib import Path
+
+import numpy as np
+import torch
+from PIL import Image, ImageOps
+
+
+REVISION = "4da003c334786c5c4edc1e369b724e0aa84f390a"
+RELEASE_SHA = "0379600297ad8840bc84d35c4d911d1e708b519e84ee6a5a0e570365ee64a5a9"
+UPSTREAM_FILES = {
+    "models/uni_controlnet.py": "c103d17361e75adfd3ff961d9f044fbdfc268f2fd47ad44ba4edbb7d233f0ef9",
+    "models/local_adapter.py": "5a3c9fb58c8d7612a951facbfb2018de68586484244a16abfd4b9cabec7de213",
+    "models/global_adapter.py": "f5b4d6b15d161764162c3a8186d9abfadc8eea580e8fd2bc5fdd79c42516639a",
+    "models/ddim_hacked.py": "adfbe24626f9fe0cdc1cd543b66e7351abe8014584afcbf008cfdec9bd6a6ae7",
+    "configs/local_v15.yaml": "76f7e26d428150df04dcfeb2a53df930a802e8611863055dce3d8e19483d0926",
+    "configs/global_v15.yaml": "adc5558bc7e3c31d6d4650772ce5cb8d4c9189e5832d5852dd5f403a503444d2",
+    "configs/uni_v15.yaml": "415ee2649325154c78ade5077d4dcd67902c8da2438cceef9fabc1ff4e88f0ff",
+}
+SIZE = (384, 512)  # PIL takes width, height
+RESIZE = getattr(Image, "Resampling", Image).BILINEAR
+STEPS = {"local": 14183, "global": 14182}
+
+
+def file_hash(path):
+    h = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(4 * 1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def save(path, writer):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        writer(tmp)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def pin(directory, config):
+    """An inference shard can join an existing directory only for the same protocol."""
+    directory.mkdir(parents=True, exist_ok=True)
+    dest = directory / "protocol.json"
+    temp = directory / (".protocol." + uuid.uuid4().hex)
+    temp.write_text(json.dumps(config, indent=2, sort_keys=True), encoding="utf-8")
+    try:
+        try:
+            os.link(temp, dest)
+        except FileExistsError:
+            pass
+        if json.loads(dest.read_text(encoding="utf-8")) != config:
+            raise ValueError(f"Different protocol already registered at {dest}")
+    finally:
+        temp.unlink()
+
+
+def records(manifest, training):
+    rows, seen = [], set()
+    with manifest.open(encoding="utf-8-sig") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            for name in ("id", "category"):
+                val = row[name]
+                if not isinstance(val, str) or not val or val in (".", "..") or "/" in val or "\\" in val:
+                    raise ValueError(f"Invalid {name}: {val!r}")
+            if not isinstance(row["text"], str):
+                raise ValueError("Expected text string")
+            key = (row["category"], row["id"])
+            if not training and key in seen:
+                raise ValueError(f"Duplicate output ID {key}")
+            seen.add(key)
+            rows.append(row)
+    if not rows:
+        raise ValueError(f"Empty manifest: {manifest}")
+    return rows
+
+
+def rgb(path):
+    with Image.open(path) as image:
+        return image.convert("RGB")
+
+
+def sketch_tensor(path, dark_lines):
+    image = rgb(path).convert("L").resize(SIZE, RESIZE)
+    if dark_lines:
+        image = ImageOps.invert(image)
+    plane = torch.from_numpy(np.array(image, dtype=np.uint8)).float().div_(255)
+    # The seven official RGB slots are canny, mlsd, hed, sketch, pose, depth, seg.
+    local = torch.zeros(21, SIZE[1], SIZE[0])
+    local[9:12] = plane
+    return local
+
+
+def epoch_batches(length, batch_size, seed, start_microstep, total_microsteps):
+    if length % batch_size:
+        raise ValueError("Training manifest must form complete microbatches with this batch size")
+    per_epoch = length // batch_size
+    epoch, offset = divmod(start_microstep, per_epoch)
+    remaining = total_microsteps - start_microstep
+    while remaining > 0:
+        order = list(range(length))
+        random.Random(seed + epoch).shuffle(order)
+        for j in range(offset, per_epoch):
+            yield order[j * batch_size:(j + 1) * batch_size]
+            remaining -= 1
+            if not remaining:
+                return
+        epoch += 1
+        offset = 0
+
+
+def upstream_config(args, mode):
+    for rel, expected in UPSTREAM_FILES.items():
+        data = (args.upstream / rel).read_bytes().replace(b"\r\n", b"\n")
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise ValueError(f"Expected Uni-ControlNet {REVISION}: {rel}")
+    sys.path.insert(0, str(args.upstream.resolve()))
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    from omegaconf import OmegaConf
+    from ldm.modules.diffusionmodules import util
+    from torch.utils.checkpoint import checkpoint
+
+    # The original custom autograd function differentiates every UNet parameter
+    # even when frozen. Non-reentrant rematerialization retains adapter gradients.
+    def rematerialize(fn, inputs, params, flag):
+        if flag and torch.is_grad_enabled():
+            return checkpoint(fn, *inputs, use_reentrant=False)
+        return fn(*inputs)
+
+    util.checkpoint = rematerialize
+    config = OmegaConf.load(args.upstream / "configs" / f"{mode}_v15.yaml")
+    config.model.params.cond_stage_config.params = {"version": str(args.clip.resolve())}
+    return config
+
+
+def load_torch(path):
+    # All callers use the SHA-verified release or checkpoints from this local run.
+    try:
+        return torch.load(path, map_location="cpu", weights_only=False)
+    except TypeError:
+        return torch.load(path, map_location="cpu")
+
+
+def load_generator(args, mode):
+    config = upstream_config(args, mode)
+    from ldm.util import instantiate_from_config
+
+    model = instantiate_from_config(config.model).cpu()
+    release = load_torch(args.weights)
+    state = release.get("state_dict", release)
+    keys = model.state_dict()
+    # The published combined checkpoint supplies the *same* frozen SD1.5 for
+    # both branch models. Discard only the other adapter and position indices
+    # which some transformers versions register as nonpersistent buffers.
+    selected = {key: value for key, value in state.items() if key in keys}
+    missing = model.load_state_dict(selected, strict=False).missing_keys
+    if any(not key.endswith(".position_ids") for key in missing):
+        raise ValueError(f"Incomplete released weights for {mode}: {missing[:10]}")
+    model.requires_grad_(False).eval()
+    return model.cuda()
+
+
+class SwatchEncoder:
+    def __init__(self, path):
+        from transformers import AutoProcessor, CLIPVisionModelWithProjection
+        self.processor = AutoProcessor.from_pretrained(str(path), local_files_only=True)
+        self.model = CLIPVisionModelWithProjection.from_pretrained(
+            str(path), local_files_only=True
+        ).cuda().eval().requires_grad_(False)
+
+    @torch.no_grad()
+    def __call__(self, files):
+        images = [rgb(path) for path in files]
+        pixels = self.processor(images=images, return_tensors="pt")["pixel_values"]
+        # Uni's ContentDetector uses CLIP.get_image_features (pooled projection).
+        return self.model(pixel_values=pixels.cuda()).image_embeds.float()
+
+
+def common_config(args):
+    if not torch.cuda.is_available():
+        raise RuntimeError("Uni-ControlNet requires a CUDA worker.")
+    if int(os.environ.get("WORLD_SIZE", "1")) != 1:
+        raise ValueError("One process per training branch or render shard; assign one visible GPU.")
+    if file_hash(args.weights) != RELEASE_SHA:
+        raise ValueError("Unexpected released weights. Expected shihaozhao/uni-controlnet/uni.ckpt.")
+    if args.precision == "bf16" and not torch.cuda.is_bf16_supported():
+        raise RuntimeError("Selected GPU does not support bf16; use --precision fp32.")
+    return dict(upstream=REVISION, release_sha256=RELEASE_SHA, clip_path=str(args.clip.resolve()),
+                manifest_sha256=file_hash(args.manifest), size_wh=list(SIZE),
+                sketch_polarity=args.sketch_polarity, precision=args.precision)
+
+
+def autocast(args):
+    return torch.cuda.amp.autocast(enabled=args.precision == "bf16", dtype=torch.bfloat16)
+
+
+def training_inputs(model, branch, batch, encoder, dark_lines):
+    photos = np.stack([np.array(rgb(r["target"]).resize(SIZE, RESIZE)) for r in batch])
+    x = torch.from_numpy(photos).float().div_(127.5).sub_(1.0)
+    texts = [r["text"] if random.random() >= 0.5 else "" for r in batch]
+    local, glob = [], []
+    if branch == "local":
+        local = torch.stack([sketch_tensor(r["sketch"], dark_lines) for r in batch])
+        for i in range(len(batch)):
+            if random.random() < 0.5:
+                local[i].zero_()
+        local = local.permute(0, 2, 3, 1)
+    else:
+        glob = encoder([r["swatch"] for r in batch])
+        for i in range(len(batch)):
+            if random.random() < 0.5:
+                glob[i].zero_()
+    return model.get_input(dict(jpg=x, txt=texts, local_conditions=local,
+                                global_conditions=glob), "jpg")
+
+
+def train(args):
+    import fcntl
+    rows = records(args.manifest, training=True)
+    dark_lines = args.sketch_polarity == "dark-on-light"
+    steps = args.updates or STEPS[args.branch]
+    config = common_config(args)
+    config.update(mode="train", branch=args.branch, updates=steps, seed=args.seed,
+                  batch_size=args.batch_size, grad_accum=args.grad_accum, lr=args.lr,
+                  text_dropout=0.5, condition_dropout=0.5, n=len(rows))
+    pin(args.output, config)
+    lock = (args.output / "train.lock").open("a")
+    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    final = args.output / "adapter.pt"
+    if final.exists():
+        finished = load_torch(final)
+        if finished["protocol"] != config or finished["step"] != steps:
+            raise ValueError(f"Incompatible final weights at {final}")
+        print(f"Already complete: {final}", flush=True)
+        return
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed(args.seed)
+    model = load_generator(args, args.branch)
+    adapter = getattr(model, args.branch + "_adapter")
+    adapter.train().requires_grad_(True)
+    opt = torch.optim.AdamW(adapter.parameters(), lr=args.lr, foreach=False)
+    encoder = SwatchEncoder(args.clip) if args.branch == "global" else None
+    step = 0
+    checkpoint = args.output / "checkpoints" / "latest.pt"
+    if checkpoint.exists():
+        resume = load_torch(checkpoint)
+        if resume["protocol"] != config:
+            raise ValueError("Training checkpoint protocol mismatch")
+        adapter.load_state_dict(resume["adapter"], strict=True)
+        opt.load_state_dict(resume["optimizer"])
+        random.setstate(resume["python_rng"])
+        torch.set_rng_state(resume["cpu_rng"])
+        torch.cuda.set_rng_state(resume["gpu_rng"])
+        step = resume["step"]
+        del resume
+    batches = epoch_batches(len(rows), args.batch_size, args.seed,
+                            step * args.grad_accum, steps * args.grad_accum)
+    while step < steps:
+        opt.zero_grad(set_to_none=True)
+        total = torch.zeros((), device="cuda")
+        for _ in range(args.grad_accum):
+            batch = [rows[j] for j in next(batches)]
+            z, cond = training_inputs(model, args.branch, batch, encoder, dark_lines)
+            with autocast(args):
+                loss, _ = model(z, cond)
+            (loss / args.grad_accum).backward()
+            total += loss.detach().float()
+        norm = torch.nn.utils.clip_grad_norm_(adapter.parameters(), float("inf"),
+                                             error_if_nonfinite=True)
+        if not torch.isfinite(total) or (step == 0 and norm.item() == 0):
+            raise RuntimeError("Nonfinite loss or missing adapter gradient")
+        opt.step()
+        step += 1
+        if step == 1 or step % 25 == 0 or step == steps:
+            print(json.dumps(dict(branch=args.branch, step=step, loss=total.item()/args.grad_accum,
+                                  gradient_norm=norm.item())), flush=True)
+        if step % args.save_every == 0 or step == steps or step == args.stop_after:
+            packet = dict(protocol=config, step=step, adapter=adapter.state_dict(),
+                          optimizer=opt.state_dict(), python_rng=random.getstate(),
+                          cpu_rng=torch.get_rng_state(), gpu_rng=torch.cuda.get_rng_state())
+            save(checkpoint, lambda path: torch.save(packet, path))
+        if step == args.stop_after and step < steps:
+            return
+    save(final, lambda path: torch.save(dict(protocol=config, step=steps,
+                                            adapter=adapter.state_dict()), path))
+
+
+def load_adapter(model, path, branch, cfg):
+    obj = load_torch(path)
+    training = obj["protocol"]
+    if training["branch"] != branch or obj["step"] != training["updates"]:
+        raise ValueError(f"Expected a completed {branch} checkpoint")
+    for key in ("upstream", "release_sha256", "size_wh", "sketch_polarity"):
+        if training[key] != cfg[key]:
+            raise ValueError(f"{branch} {key} disagrees with inference")
+    getattr(model, branch + "_adapter").load_state_dict(obj["adapter"], strict=True)
+    return training
+
+
+@torch.no_grad()
+def infer(args):
+    rows = records(args.manifest, training=False)
+    if not 0 <= args.shard_index < args.num_shards:
+        raise ValueError("Invalid shard")
+    config = common_config(args)
+    config.update(mode="infer", steps=args.steps, cfg=args.cfg, eta=0.0,
+                  local_sha256=file_hash(args.local_checkpoint),
+                  global_sha256=file_hash(args.global_checkpoint), seed_source="manifest",
+                  local_strength=1.0, global_strength=1.0, negative_prompt=args.negative_prompt)
+    pin(args.output, config)
+    model = load_generator(args, "uni")
+    left = load_adapter(model, args.local_checkpoint, "local", config)
+    right = load_adapter(model, args.global_checkpoint, "global", config)
+    if left["manifest_sha256"] != right["manifest_sha256"]:
+        raise ValueError("Adapters were trained against different training manifests")
+    encoder = SwatchEncoder(args.clip)
+    from models.ddim_hacked import DDIMSampler
+    sampler = DDIMSampler(model)
+    unconditional_text = model.get_learned_conditioning([args.negative_prompt])
+    dark_lines = args.sketch_polarity == "dark-on-light"
+    for row in rows[:args.limit][args.shard_index::args.num_shards]:
+        path = args.output / row["category"] / (row["id"] + ".png")
+        if path.exists():
+            with Image.open(path) as saved:
+                if saved.mode != "RGB" or saved.size != SIZE:
+                    raise ValueError(f"Invalid existing render: {path}")
+                saved.verify()
+            continue
+        local = sketch_tensor(row["sketch"], dark_lines)[None].cuda()
+        glob = encoder([row["swatch"]])
+        prompt = model.get_learned_conditioning([row["text"]])
+        cond = dict(local_control=[local], global_control=[glob], c_crossattn=[prompt])
+        uc = dict(local_control=[local], global_control=[torch.zeros_like(glob)],
+                  c_crossattn=[unconditional_text])
+        torch.manual_seed(int(row["seed"]))
+        torch.cuda.manual_seed(int(row["seed"]))
+        with autocast(args):
+            z, _ = sampler.sample(args.steps, 1, (4, SIZE[1]//8, SIZE[0]//8),
+                                  cond, verbose=False, eta=0.,
+                                  unconditional_guidance_scale=args.cfg,
+                                  unconditional_conditioning=uc, global_strength=1.)
+            output = model.decode_first_stage(z)
+        pixels = output[0].float().permute(1, 2, 0).mul(127.5).add(127.5)
+        image = Image.fromarray(pixels.clamp(0, 255).byte().cpu().numpy())
+        save(path, lambda tmp: image.save(tmp, format="PNG"))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    train_cli = commands.add_parser("train")
+    infer_cli = commands.add_parser("infer")
+    for sub in (train_cli, infer_cli):
+        sub.add_argument("--manifest", type=Path, required=True)
+        sub.add_argument("--output", type=Path, required=True)
+        for name in ("upstream", "weights", "clip"):
+            default = os.environ.get("BF_UNI_" + name.upper())
+            sub.add_argument("--" + name, type=Path, default=default, required=not default)
+        sub.add_argument("--sketch-polarity", choices=["dark-on-light","light-on-dark"],
+                         default="dark-on-light")
+        sub.add_argument("--precision", choices=["bf16","fp32"], default="bf16")
+    train_cli.add_argument("--branch", choices=list(STEPS), required=True)
+    train_cli.add_argument("--updates", type=int)
+    train_cli.add_argument("--batch-size", type=int, default=1)
+    train_cli.add_argument("--grad-accum", type=int, default=8)
+    train_cli.add_argument("--seed", type=int, default=42)
+    train_cli.add_argument("--lr", type=float, default=1e-5)
+    train_cli.add_argument("--save-every", type=int, default=250)
+    train_cli.add_argument("--stop-after", type=int, help="Pause after this update, retaining resume state")
+    infer_cli.add_argument("--local-checkpoint", type=Path, required=True)
+    infer_cli.add_argument("--global-checkpoint", type=Path, required=True)
+    infer_cli.add_argument("--steps", type=int, default=50)
+    infer_cli.add_argument("--cfg", type=float, default=7.)
+    infer_cli.add_argument("--negative-prompt", default=" worst quality, low quality")
+    infer_cli.add_argument("--shard-index", type=int, default=0)
+    infer_cli.add_argument("--num-shards", type=int, default=1)
+    infer_cli.add_argument("--limit", type=int)
+    args = parser.parse_args()
+    for name in ("updates","batch_size","grad_accum","save_every","steps","num_shards","limit"):
+        value = getattr(args, name, None)
+        if value is not None and value < 1:
+            parser.error(f"{name} must be positive")
+    (train if args.action == "train" else infer)(args)
+
+
+if __name__ == "__main__":
+    main()
