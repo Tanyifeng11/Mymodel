@@ -71,6 +71,8 @@ def manifest(args):
     path = Path(args.project) / 'data/processed/bf_full_audit_v1/test_clean.json'
     data = Path(args.data)
     source = read(path)
+    primary_bag = data/'test/bag'
+    bag_source = primary_bag if primary_bag.is_dir() else data.parent/'old/BF/test/bag'
     base, trained, pool, exposure = training_exposure(args)
     counts = Counter()
     conditions = {name: Counter() for name in ('caption', 'sketch', 'texture', 'gt')}
@@ -94,6 +96,9 @@ def manifest(args):
         root = product(image_paths['gt'])
         if root is None:
             raise ValueError(f'测试商品根无法解析: {identity}')
+        if category == 'bag' and bag_source != primary_bag:
+            image_paths = {key:str(bag_source.joinpath(*PurePosixPath(value).parts[2:]))
+                           for key, value in image_paths.items()}
         pair = dict(
             case_id=f'{category}_{stem}', category=category, sample_id=identity.as_posix(),
             caption=caption, seed=SEED, product=root, **image_paths,
@@ -130,6 +135,7 @@ def manifest(args):
     )})
     audit = dict(
         manifest_path=str(path), manifest_sha256=sha256(path), official_count=len(source),
+        bag_source=str(bag_source),
         selected_count=len(pairs), classes={key: counts[key] for key in CATEGORIES},
         garment_count=len(pairs) - counts['bag'], bag_count=counts['bag'],
         condition_counts={name: dict(total=sum(values.values()),
