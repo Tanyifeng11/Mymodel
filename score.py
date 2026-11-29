@@ -2,10 +2,12 @@
 
 import argparse
 import csv
+import datetime
 import hashlib
 import importlib.util
 import json
 import os
+import socket
 import sys
 import tempfile
 from collections import Counter
@@ -55,7 +57,8 @@ def import_scorer(folder):
         raise ValueError("The BF scoring or mask implementation differs from the registered version")
     # The cluster bundle can carry the offline pytorch-fid package in fidlib/.
     sys.path[:0] = [str(folder / "fidlib"), str(folder)]
-    spec = importlib.util.spec_from_file_location("bf_registered_score", source)
+    # Use the actual filename as import name so spawned DataLoader workers can import it.
+    spec = importlib.util.spec_from_file_location("score_existing", source)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
@@ -107,7 +110,8 @@ def extract_chunk(shared, args, records, models):
     extractor, perceptual = models
     dataset = shared.ArchivedPairs(records, args.scorer_dir / "garment_mask_utils.py")
     loader = torch.utils.data.DataLoader(dataset, batch_size=args.batch_size,
-                 num_workers=args.workers, shuffle=False, collate_fn=shared.collate)
+                 num_workers=args.workers, shuffle=False, collate_fn=shared.collate,
+                 multiprocessing_context="spawn" if args.workers and args.world > 1 else None)
     scored, features, targets = [], [], []
     with torch.inference_mode():
         for metrics, gen, gt in loader:
@@ -153,23 +157,39 @@ def scores_for_panel(shared, args, scored, features, targets, indices):
     return summary
 
 
-def run(args):
-    shared = import_scorer(args.scorer_dir)
-    import numpy as np
+def chunks_for(total, rank, world):
+    start = total * rank // world
+    end = total * (rank + 1) // world
+    return [(i, min(i + CHUNK_SIZE, end)) for i in range(start, end, CHUNK_SIZE)]
+
+
+def bind_worker(args):
     import torch
-    records, population = read_records(args)
+    import torch.distributed as dist
+    rank = int(os.getenv("RANK", "0"))
+    local = int(os.getenv("LOCAL_RANK", "0"))
+    args.world = world = int(os.getenv("WORLD_SIZE", "1"))
+    if args.device == "cpu" and args.smoke and world == 1:
+        return 0, {"rank":0, "device":"cpu", "name":"CPU", "node":socket.gethostname()}
+    if not (args.device == "cuda" and torch.cuda.is_available() and world == 4 and
+            int(os.getenv("LOCAL_WORLD_SIZE", "0")) == 4 and rank == local and
+            0 <= rank < 4 and torch.cuda.device_count() == 4):
+        raise ValueError("Use torchrun --standalone --nproc_per_node=4 on four visible GPUs with --device cuda")
+    torch.cuda.set_device(local)
+    args.device = f"cuda:{local}"
+    # Only metadata and synchronization travel over Gloo. All model forwards run
+    # on the assigned CUDA device; large feature arrays are shared via atomic chunk files.
+    dist.init_process_group("gloo", timeout=datetime.timedelta(hours=6))
+    visible = os.getenv("CUDA_VISIBLE_DEVICES", "").split(",")
+    return rank, {"rank":rank, "device":args.device, "name":torch.cuda.get_device_name(local),
+                  "visible_id":visible[local] if len(visible)==4 else str(local),
+                  "node":socket.gethostname(), "job_id":os.getenv("SLURM_JOB_ID")}
+
+
+def register(shared, args, population, workers):
+    import torch
     root = args.output
-    root.mkdir(parents=True, exist_ok=True)
     registration_file = args.manifest.parent / "registration_four.json"
-    if args.device.startswith("cuda") and not torch.cuda.is_available():
-        raise RuntimeError("Requested CUDA scoring device is unavailable")
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    torch.backends.cudnn.benchmark = False
-    if os.name == "posix":
-        import fcntl
-        lock = (root / ".score.lock").open("a+")
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     weights = {key: sha(args.torch_home / "hub/checkpoints" / key) for key in OFFLINE_WEIGHTS}
     if weights != OFFLINE_WEIGHTS:
         raise ValueError("Offline Inception/AlexNet checkpoint mismatch")
@@ -177,8 +197,10 @@ def run(args):
         "registration_four_sha256": sha(registration_file),
         "population_sha256": population, "source_image_root": str(args.images.resolve()),
         "mask_sha256": MASKS, "scorer_sha256": SCORER, "suite_score_sha256": sha(__file__),
-        "weights_sha256": weights, "geometry_wh": [384, 512], "device": args.device,
-        "gpu": torch.cuda.get_device_name(args.device) if args.device.startswith("cuda") else None,
+        "weights_sha256": weights, "geometry_wh": [384, 512], "device": args.device.split(":")[0],
+        "gpu": workers[0]["name"] if args.world > 1 else None,
+        "feature_workers": args.world, "feature_devices": [w["name"] for w in workers],
+        "partition": "contiguous manifest intervals; global FID and KID on the ordered union",
         "batch_size": args.batch_size, "tf32": False, "kernel_block_size": args.kernel_block_size,
         "environment": {k: version(k) for k in ("torch","torchvision","Pillow","lpips","numpy","scipy","scikit-image")},
         "pytorch_fid": getattr(__import__("pytorch_fid"), "__version__", None), "opencv": shared.cv2.__version__}
@@ -191,45 +213,104 @@ def run(args):
     if not registered_copy.exists():
         atomic(registered_copy, lambda tmp: tmp.write_bytes(registration_file.read_bytes()))
     if sha(registered_copy) != protocol["registration_four_sha256"]:
-        raise ValueError("Stored four-category registration differs from the scoring registration")
-    chunks = root / ".feature_chunks"
-    chunks.mkdir(exist_ok=True)
-    metadata, blocks_f, blocks_g, digests = [], [], [], []
+        raise ValueError("Stored test registration differs from scoring registration")
+    (root / ".feature_chunks").mkdir(exist_ok=True)
+
+
+def chunk_path(root, start, end):
+    return root / ".feature_chunks" / f"chunk-{start:06d}-{end:06d}.npz"
+
+
+def extract_rank(shared, args, records, rank, worker, protocol):
+    import numpy as np
+    root = args.output
     models = None
-    for offset in range(0, len(records), CHUNK_SIZE):
-        section = records[offset:offset + CHUNK_SIZE]
-        signature, image_hashes = input_signature(section)
-        digests.append(signature)
-        cache = chunks / f"chunk-{offset:06d}.npz"
-        if not cache.is_file():
+    completed = []
+    fresh, reused = 0, 0
+    for start,end in chunks_for(len(records), rank, args.world):
+        part = records[start:end]
+        signature, image_hashes = input_signature(part)
+        cache = chunk_path(root, start, end)
+        marker = cache.with_suffix(".sha256")
+        cached_digest = sha(cache) if cache.is_file() and marker.is_file() else None
+        common = {"start":start, "end":end, "rank":rank, "protocol":protocol, "input_sha256":signature}
+        if cached_digest and marker.read_text(encoding="ascii").strip() == cached_digest:
+            with np.load(cache, allow_pickle=False) as saved:
+                if json.loads(saved["metadata"].item()) != common:
+                    raise ValueError(f"Input or protocol changed for {cache.name}")
+            reused += len(part)
+        else:
             if models is None:
                 feature_model, perceptual, _ = shared.offline_models(args)
                 models = feature_model, perceptual
-            scored, f, g = extract_chunk(shared, args, section, models)
-            write_npz(cache, input_sha256=signature, rows=as_json(scored), generated=f, real=g)
-        else:
+            scored, f, g = extract_chunk(shared, args, part, models)
+            for row, digest in zip(scored, image_hashes):
+                row["generated_sha256"] = digest
+            write_npz(cache, metadata=as_json(common), worker=as_json(worker),
+                      rows=as_json(scored), generated=f, real=g)
+            cached_digest = sha(cache)
+            atomic(marker, lambda tmp: tmp.write_text(cached_digest + "\n", encoding="ascii"))
+            fresh += len(part)
+        completed.append(dict(start=start,end=end,input_sha256=signature,cache_sha256=cached_digest))
+        print(f"rank={rank} device={args.device} manifest[{start}:{end}] fresh={fresh} reused={reused}", flush=True)
+    return {"worker":worker, "chunks":completed, "fresh":fresh, "reused":reused}
+
+
+def merge_chunks(root, records, receipts, protocol):
+    import numpy as np
+    world = len(receipts)
+    features = np.empty((len(records), 2048), dtype=np.float32)
+    targets = np.empty_like(features)
+    rows, input_digests, provenance = [], [], []
+    for rank, receipt in enumerate(receipts):
+        bounds = chunks_for(len(records), rank, world)
+        entries = receipt["chunks"]
+        if (receipt["worker"]["rank"] != rank or [(e["start"], e["end"]) for e in entries] != bounds or
+            receipt["fresh"] + receipt["reused"] != sum(end-start for start,end in bounds)):
+            raise ValueError(f"Missing/overlapping scoring range on rank {rank}")
+        for entry in entries:
+            start, end = entry["start"], entry["end"]
+            cache = chunk_path(root,start,end)
+            if start != len(rows) or sha(cache) != entry["cache_sha256"]:
+                raise ValueError(f"Noncontiguous or modified scoring chunk {cache}")
             with np.load(cache, allow_pickle=False) as saved:
-                if saved["input_sha256"].item() != signature:
-                    raise ValueError(f"Score input changed for {cache.name}; use a new output directory")
-                scored = json.loads(saved["rows"].item())
-                f, g = saved["generated"], saved["real"]
-        for item, image_hash in zip(scored, image_hashes):
-            item["generated_sha256"] = image_hash
-        metadata.extend(scored)
-        blocks_f.append(f)
-        blocks_g.append(g)
-        print(f"Features and metrics {len(metadata)}/{len(records)}", flush=True)
+                meta = json.loads(saved["metadata"].item())
+                expect = {"start":start,"end":end,"rank":rank,"protocol":protocol,
+                          "input_sha256":entry["input_sha256"]}
+                if meta != expect:
+                    raise ValueError(f"Wrong metadata in scoring chunk {cache}")
+                block = json.loads(saved["rows"].item())
+                indices = [(r["category"],r["product_id"]) for r in records[start:end]]
+                if [(r["category"],r["product_id"]) for r in block] != indices:
+                    raise ValueError(f"Product IDs / order do not match the manifest in {cache}")
+                for key, dest in (("generated",features),("real",targets)):
+                    matrix = saved[key]
+                    if matrix.dtype != np.float32 or matrix.shape != (end-start,2048) or not np.isfinite(matrix).all():
+                        raise ValueError(f"Invalid {key} features in {cache}")
+                    dest[start:end] = matrix
+                rows.extend(block)
+                input_digests.append(meta["input_sha256"])
+                origin = json.loads(saved["worker"].item())
+                if origin["rank"] != rank or origin["device"] != receipt["worker"]["device"]:
+                    raise ValueError(f"Invalid feature extraction device for {cache}")
+                provenance.append(dict(start=start,end=end,worker=origin))
+    if len(rows) != len(records):
+        raise ValueError("Global score requested before every registered product was merged")
+    return rows, features, targets, hashlib.sha256("".join(input_digests).encode()).hexdigest(), provenance
+
+
+def publish(shared, args, records, receipts, protocol):
+    import numpy as np
+    root = args.output
+    metadata, f, g, input_hash, provenance = merge_chunks(root,records,receipts,protocol)
     feature_path, csv_path, summary_path = (root / x for x in ("features.npz", "per_image.csv", "summary.json"))
-    input_hash = hashlib.sha256("".join(digests).encode()).hexdigest()
     if summary_path.exists():
         previous = json.loads(summary_path.read_text(encoding="utf-8"))
-        if (previous["input_content_sha256"] != input_hash or previous["protocol_sha256"] != sha(protocol_path)
+        if (previous["input_content_sha256"] != input_hash or previous["protocol_sha256"] != protocol
                 or previous["features_sha256"] != sha(feature_path) or previous["per_image_sha256"] != sha(csv_path)):
             raise ValueError("Existing scores or their inputs have changed")
         print(f"Verified complete scores: {summary_path}", flush=True)
         return
-    f, g = np.concatenate(blocks_f), np.concatenate(blocks_g)
-    del blocks_f, blocks_g, models
     def write_csv(path):
         with path.open("w", newline="", encoding="utf-8") as stream:
             writer = csv.DictWriter(stream, fieldnames=["product_id", "category", "generated_sha256", "mask_source",
@@ -239,13 +320,60 @@ def run(args):
     atomic(csv_path, write_csv)
     write_npz(feature_path, generated=f, real=g, category=np.asarray([r["category"] for r in metadata]),
               product_id=np.asarray([r["product_id"] for r in metadata]))
+    # Neither FID nor KID is additive over shards. Use the original scoring
+    # functions exactly once on every paired feature in the registered panel.
+    panel = scores_for_panel(shared, args, metadata, f, g, list(range(len(records))))
     result = {"model": args.model, "scope": "smoke" if args.smoke else "official_four_garment_categories",
-              "heldout": None, "input_content_sha256": input_hash, "protocol_sha256": sha(protocol_path),
+              "heldout": None, "input_content_sha256": input_hash, "protocol_sha256": protocol,
               "features_sha256": sha(feature_path), "per_image_sha256": sha(csv_path),
-              "panels": {"four_garment_categories": scores_for_panel(
-                  shared, args, metadata, f, g, list(range(len(records))))}}
+              "scoring_ranks": [dict(r["worker"], n=r["fresh"]+r["reused"],
+                                     freshly_extracted=r["fresh"], reused=r["reused"]) for r in receipts],
+              "feature_shards": provenance, "distribution_rank": 0,
+              "panels": {"four_garment_categories": panel}}
     json_out(summary_path, result)
     print(summary_path, flush=True)
+
+
+def run(args):
+    import torch
+    import torch.distributed as dist
+    shared = import_scorer(args.scorer_dir)
+    records, population = read_records(args)
+    rank, worker = bind_worker(args)
+    lock = None
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cudnn.benchmark = False
+        workers = [worker]
+        if args.world > 1:
+            workers = [None] * args.world
+            dist.all_gather_object(workers, worker)
+            if len({w["node"] for w in workers}) != 1 or len({w["visible_id"] for w in workers}) != 4:
+                raise ValueError("Expected four distinct visible GPU devices on one allocated node")
+        if rank == 0:
+            args.output.mkdir(parents=True, exist_ok=True)
+            if os.name == "posix":
+                import fcntl
+                lock = (args.output / ".score.lock").open("a+")
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            register(shared,args,population,workers)
+        if args.world > 1:
+            dist.barrier()
+        protocol = sha(args.output / "protocol.json")
+        receipt = extract_rank(shared,args,records,rank,worker,protocol)
+        receipts = [receipt]
+        if args.world > 1:
+            receipts = [None] * args.world
+            dist.all_gather_object(receipts, receipt)
+            dist.destroy_process_group()
+        if rank == 0:
+            publish(shared,args,records,receipts,protocol)
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        if lock is not None:
+            lock.close()
 
 
 def main():
@@ -264,6 +392,12 @@ def main():
                 panels["five_categories"]["n"] != 5 or
                 panels["five_categories"]["counts_by_category"] != dict(dict.fromkeys(COUNTS, 1), bag=1)):
             raise ValueError("Unexpected legacy five-example smoke receipt")
+        if protocol.get("feature_workers") == 4:
+            ranks = summary["scoring_ranks"]
+            if ([(r["rank"], r["device"], r["n"]) for r in ranks] !=
+                    [(i, f"cuda:{i}", 1) for i in range(4)] or
+                    len({r["visible_id"] for r in ranks}) != 4 or summary["distribution_rank"] != 0):
+                raise ValueError("Missing four distinct one-product CUDA scoring receipts")
         for name, key in (("protocol.json","protocol_sha256"), ("per_image.csv","per_image_sha256"),
                           ("features.npz","features_sha256")):
             if sha(root/name) != summary[key]:
@@ -281,7 +415,8 @@ def main():
     parser.add_argument("--scorer-dir", type=Path,
               default=Path.home() / "BF-Fashion-/eval_output/existing_metrics_20261127_y8OWMr")
     parser.add_argument("--torch-home", type=Path, default=Path.home() / "MAGDiff/models/torch")
-    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--device", choices=("cuda","cpu"), default="cuda",
+                        help="Four-rank CUDA; explicit CPU is for single-process diagnostic smoke only")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--kernel-block-size", type=int, default=256)

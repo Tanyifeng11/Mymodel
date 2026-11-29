@@ -325,6 +325,9 @@ def train(args):
     adapter.train().requires_grad_(True)
     device = next(adapter.parameters()).device
     opt = torch.optim.AdamW(adapter.parameters(), lr=args.lr, foreach=False)
+    if rank == 0:
+        count = sum(p.numel() for group in opt.param_groups for p in group["params"] if p.requires_grad)
+        print(json.dumps(dict(branch=args.branch, trainable_parameters=count)), flush=True)
     encoder = SwatchEncoder(args) if args.branch == "global" else None
     step = 0
     history = []

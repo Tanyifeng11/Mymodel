@@ -132,6 +132,12 @@ def gather(run, model):
     population = hashlib.sha256(("\n".join(sorted(keys)) + "\n").encode()).hexdigest()
     require(population == PRODUCTS, "Per-image score IDs differ from the registered four-category test")
     scores = summary["panels"]["four_garment_categories"]
+    ranks = summary["scoring_ranks"]
+    require(protocol["feature_workers"] == 4 and summary["distribution_rank"] == 0 and
+            sorted(r["rank"] for r in ranks) == [0, 1, 2, 3] and
+            len({r["device"] for r in ranks}) == 4 and
+            all(r["n"] > 0 and r["freshly_extracted"] + r["reused"] == r["n"] for r in ranks) and
+            sum(r["n"] for r in ranks) == len(rows), "Four-device scoring receipt differs from registered products")
     require(len(rows) == sum(COUNTS.values()) == scores["n"] == scores["fid_n"] == scores["kid_n"]
             and scores["counts_by_category"] == COUNTS and math.isfinite(scores["fid"]) and
             math.isfinite(scores["kid_unscaled"]), "Incomplete distribution metrics")

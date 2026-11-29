@@ -320,6 +320,9 @@ def train(args):
         branch = DistributedDataParallel(control, device_ids=[device.index]) if world > 1 else control
         optimizer = torch.optim.AdamW(control.parameters(), lr=args.lr, betas=(.9, .999),
                                       eps=1e-8, weight_decay=.01, fused=True)
+        if rank == 0:
+            count = sum(p.numel() for group in optimizer.param_groups for p in group["params"] if p.requires_grad)
+            print(json.dumps(dict(branch="single", trainable_parameters=count)), flush=True)
         if checkpoint:
             optimizer.load_state_dict(torch.load(checkpoint / "optimizer.pt", map_location="cpu",
                                                  weights_only=True))

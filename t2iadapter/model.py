@@ -289,6 +289,9 @@ def train(args, device, world, rank):
     module.train().to(device)
     model = DistributedDataParallel(module, device_ids=[device.index] if device.type == "cuda" else None) if world > 1 else module
     optimizer = torch.optim.AdamW(module.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    if rank == 0:
+        count = sum(p.numel() for group in optimizer.param_groups for p in group["params"] if p.requires_grad)
+        print(json.dumps(dict(branch=args.branch, trainable_parameters=count)), flush=True)
     recipe = dict(branch=args.branch, source=UPSTREAM, initial_sha256=WEIGHTS[args.branch][1],
                   backbone=str(Path(args.base).resolve()), clip=str(Path(args.clip).resolve()) if args.branch == "style" else None,
                   manifest_sha256=digest(args.manifest), training_products=len(rows), width=SIZE[0], height=SIZE[1],

@@ -9,10 +9,8 @@ case "$model" in
     *) echo "Expected a two-branch model" >&2; exit 2 ;;
 esac
 IFS=, read -ra devices <<< "${CUDA_VISIBLE_DEVICES:?No Slurm GPUs exported}"
-case "${#devices[@]}" in
-    2|4) per_branch=$((${#devices[@]} / 2)) ;;
-    *) echo 'Expected two or four allocated GPUs' >&2; exit 2 ;;
-esac
+if (( ${#devices[@]} != 4 )); then echo 'Paired training requires four allocated GPUs' >&2; exit 2; fi
+per_branch=2
 run_branch() {
     local i="$1"
     local start=$((i * per_branch))

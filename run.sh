@@ -38,12 +38,8 @@ print(json.dumps(dict(python=platform.python_version(), torch=str(torch.__versio
 PY
 if [[ "$stage" == prepare ]]; then exec "$py" "$suite/prepare.py"; fi
 test -s "$manifests/registration_four.json"
-worker_count="${BF_TRAIN_GPUS:-1}"
-case "$worker_count" in 1|2|4|8) ;; *) exit 2 ;; esac
-runner=("$py")
-if (( worker_count > 1 )); then
-    runner+=(-m torch.distributed.run --standalone --nproc_per_node="$worker_count")
-fi
+IFS=, read -ra devices <<< "${CUDA_VISIBLE_DEVICES:?No Slurm GPUs exported}"
+visible=${#devices[@]}
 common=(); train_args=(); infer_args=(); train_stop=--stop-after
 case "$model" in
     controlnet)
@@ -66,12 +62,18 @@ case "$stage" in
     *) echo "Unknown stage $stage" >&2; exit 2 ;;
 esac
 if [[ "$stage" == *train ]]; then
+    if [[ "$model" == controlnet ]]; then worker_count=4; else worker_count=2; fi
+    if (( visible != worker_count )) || [[ "${BF_TRAIN_GPUS:-$worker_count}" != "$worker_count" ]]; then
+        echo "Training $model/$branch requires $worker_count visible GPUs for this branch" >&2
+        exit 2
+    fi
     printf '{"event":"training_layout","stage":"%s","job_id":"%s","branch":"%s","world":%d,"microbatch":1,"accumulation":%d,"effective_batch":8}\n' \
         "$stage" "${SLURM_JOB_ID:-local}" "$branch" "$worker_count" "$((8/worker_count))"
     if $small; then budget=2; save_every=1; else save_every=250; fi
     if [[ "$model" == controlnet ]] && $small; then train_args+=(--smoke); fi
     if (( end > 0 )); then train_args+=("$train_stop" "$end"); fi
-    exec "${runner[@]}" "$entry" train "${common[@]}" "${train_args[@]}" \
+    exec "$py" -m torch.distributed.run --standalone --nproc_per_node="$worker_count" \
+        "$entry" train "${common[@]}" "${train_args[@]}" \
         --manifest "$manifests/${prefix}train.jsonl" --output "$out/train/$branch" \
         --updates "$budget" --batch-size 1 --grad-accum "$((8/worker_count))" \
         --save-every "$save_every" --seed 42 --lr 0.00001
@@ -96,12 +98,34 @@ PY
             infer_args=(--sketch-checkpoint "$out/train/sketch/adapter-final.pt"
                         --style-checkpoint "$out/train/style/adapter-final.pt") ;;
     esac
-    exec "$py" "$entry" infer "${common[@]}" "${infer_args[@]}" \
-        --manifest "$manifests/${prefix}test_four.jsonl" --output "$out/images" --steps 50 --cfg 7 \
-        --shard-index "${BF_RENDER_INDEX:-${SLURM_ARRAY_TASK_ID:-0}}" --num-shards "${BF_RENDER_SHARDS:-1}"
+    render=("$py" "$entry" infer "${common[@]}" "${infer_args[@]}"
+        --manifest "$manifests/${prefix}test_four.jsonl" --output "$out/images" --steps 50 --cfg 7 --num-shards 4)
+    # The controller may already have given this process one of the four rank-strided slices.
+    if (( visible == 1 )); then
+        index="${BF_RENDER_INDEX:-${SLURM_ARRAY_TASK_ID:-}}"
+        if [[ ! "$index" =~ ^[0-3]$ || "${BF_RENDER_SHARDS:-4}" != 4 ]]; then
+            echo 'A single-device render worker requires an explicit shard index from 0 to 3' >&2
+            exit 2
+        fi
+        exec "${render[@]}" --shard-index "$index"
+    fi
+    if (( visible != 4 )) || [[ -n "${BF_RENDER_INDEX:-}" || "${BF_RENDER_SHARDS:-4}" != 4 ]]; then
+        echo 'Render requires four visible GPUs or an explicitly assigned one-GPU shard' >&2
+        exit 2
+    fi
+    pids=()
+    for i in "${!devices[@]}"; do
+        CUDA_VISIBLE_DEVICES="${devices[$i]}" "${render[@]}" --shard-index "$i" &
+        pids+=("$!")
+    done
+    status=0
+    for pid in "${pids[@]}"; do wait "$pid" || status=$?; done
+    exit "$status"
 fi
 score_args=()
 if $small; then score_args+=(--smoke); fi
-exec "$py" "$suite/score.py" --manifest "$manifests/${prefix}test_four.jsonl" \
+if (( visible != 4 )); then echo 'Scoring requires four visible GPUs' >&2; exit 2; fi
+exec "$py" -m torch.distributed.run --standalone --nproc_per_node=4 \
+    "$suite/score.py" --manifest "$manifests/${prefix}test_four.jsonl" \
     --images "$out/images" --output "$out/scores" --model "$label" \
-    --device "${BF_SCORE_DEVICE:-cuda}" "${score_args[@]}"
+    --device cuda "${score_args[@]}"
