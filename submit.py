@@ -376,8 +376,8 @@ def replace_pending_with_two(args, path, data, queue, history):
     if len(matches) != 1:
         raise ValueError(f"Expected a tracked job for {old_id}")
     model, stage, attempts = matches[0]
-    if model == "controlnet" or not stage.startswith("train"):
-        raise ValueError("Two GPUs are supported here only for a paired training stage")
+    if stage != "render" and (model == "controlnet" or not stage.startswith("train")):
+        raise ValueError("Two GPUs are supported here for rendering or paired training")
     old = next(job for job in attempts if job.get("id") == old_id)
     latest = attempts[-1]
     if latest is old:
@@ -389,9 +389,13 @@ def replace_pending_with_two(args, path, data, queue, history):
         rev = revision(args.revision)
         suite = worktree(model, rev)
         wrap, _, _ = job_command(model, stage, suite)
+        if stage == "render":
+            wrap = "BF_RENDER_SHARDS=2 " + wrap
         logs = root_for(model) / RUN / "logs"
         latest = dict(name=old["name"]+"-2g", id=None, revision=rev, submitted=now(),
-                      state="SUBMITTING", source="two-GPU replacement", requested_gpus=2, train_gpus=2, replaces=old_id)
+                      state="SUBMITTING", source="two-GPU replacement", requested_gpus=2, replaces=old_id)
+        if stage.startswith("train"):
+            latest["train_gpus"] = 2
         attempts.append(latest)
         save(path, data)
         proc = subprocess.run([
@@ -599,7 +603,7 @@ def main():
     repair.add_argument("--strict-four-gpus", "--adopt-four", dest="adopt_four", action="store_true",
                         help="Enroll four garment categories, requesting exactly four GPUs for every new GPU job")
     repair.add_argument("--replace-pending-with-two", metavar="JOB_ID",
-                        help="Replace one held, paired training job using a compatible two-GPU revision")
+                        help="Replace one held rendering or paired training job using a compatible two-GPU revision")
     p.add_argument("--confirm-not-submitted", metavar="EXACT_JOB_NAME",
                    help="Resolve an ambiguous submission ONLY after operator verification it never ran")
     p.add_argument("--partition", default="gpu")

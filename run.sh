@@ -79,6 +79,11 @@ if [[ "$stage" == *train ]]; then
         --save-every "$save_every" --seed 42 --lr 0.00001
 fi
 if [[ "$stage" == *render ]]; then
+    shards="${BF_RENDER_SHARDS:-4}"
+    if [[ "$shards" != 4 && ( "$stage" != render || "$shards" != 2 ) ]]; then
+        echo 'Only formal rendering supports an explicit two-GPU allocation' >&2
+        exit 2
+    fi
     "$py" - "$manifests" "${prefix}test_four" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
@@ -99,18 +104,18 @@ PY
                         --style-checkpoint "$out/train/style/adapter-final.pt") ;;
     esac
     render=("$py" "$entry" infer "${common[@]}" "${infer_args[@]}"
-        --manifest "$manifests/${prefix}test_four.jsonl" --output "$out/images" --steps 50 --cfg 7 --num-shards 4)
-    # The controller may already have given this process one of the four rank-strided slices.
+        --manifest "$manifests/${prefix}test_four.jsonl" --output "$out/images" --steps 50 --cfg 7 --num-shards "$shards")
+    # The controller may already have assigned this process a single rank-strided slice.
     if (( visible == 1 )); then
         index="${BF_RENDER_INDEX:-${SLURM_ARRAY_TASK_ID:-}}"
-        if [[ ! "$index" =~ ^[0-3]$ || "${BF_RENDER_SHARDS:-4}" != 4 ]]; then
-            echo 'A single-device render worker requires an explicit shard index from 0 to 3' >&2
+        if [[ ! "$index" =~ ^[0-3]$ ]] || (( index >= shards )); then
+            echo "A single-device render worker requires a shard index below $shards" >&2
             exit 2
         fi
         exec "${render[@]}" --shard-index "$index"
     fi
-    if (( visible != 4 )) || [[ -n "${BF_RENDER_INDEX:-}" || "${BF_RENDER_SHARDS:-4}" != 4 ]]; then
-        echo 'Render requires four visible GPUs or an explicitly assigned one-GPU shard' >&2
+    if (( visible != shards )) || [[ -n "${BF_RENDER_INDEX:-}" ]]; then
+        echo "Render requires $shards visible GPUs or an explicitly assigned one-GPU shard" >&2
         exit 2
     fi
     pids=()
