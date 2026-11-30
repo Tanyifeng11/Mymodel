@@ -18,9 +18,11 @@ from tools.e2_fft_experiment import environment
 shared, tail, init = direct.shared, direct.tail, direct.init
 RUN = 'shared_s0_sketch_kv_20261130'
 PRIOR_SHA = 'c7bdd5d538a2d4ebcb5687e408d94498c3189de13c1968c96587775b268289d8'
+TIMING_SHA = 'b379bfcec487f3bf611a861518be4cf398feacdf026ae37f9365a81faf334d19'
 BASE, CACHED = 'direct_fork', 'sketch_kv'
 ARMS = (BASE, CACHED)
 FIELDS = (*direct.FIELDS, 'peak_allocated_bytes', 'peak_above_start_bytes')
+IMAGES = (*shared.ROUTES, shared.CONTROL)
 
 
 @contextmanager
@@ -76,24 +78,29 @@ def setup(prior):
     return args, archives, pairs
 
 
-def one(args, models, pair, mask, heads, expected, arm, timed):
-    torch.cuda.synchronize()
-    start = torch.cuda.memory_allocated()
-    torch.cuda.reset_peak_memory_stats()
+def render_case(args, models, pair, mask, heads, arm, timed):
     projections = {}
     cache = sketch_projections(models[1].unet, arm == CACHED, projections)
     images, final, record = direct.render(args, models, pair, mask, (*heads, None),
                                           direct.DIRECT, timed, reference_projections=cache)
-    torch.cuda.synchronize()
-    peak = torch.cuda.max_memory_allocated()
-    for name, picture in zip((*shared.ROUTES, shared.CONTROL), (*images, final)):
-        shared.exact(picture, expected[name], (pair['case_id'], arm, name))
     calls = record['unet_calls'] // 2
     assert all(r['requests'] == calls and r['computed'] == (1 if arm == CACHED else calls)
                for r in projections.values()), (pair['case_id'], arm, projections)
     totals = {k: sum(row[k] for row in projections.values()) for k in ('requests', 'computed', 'cached_bytes')}
-    record.update(projection_layers=len(projections) // 2, sketch_kv=totals,
-                  peak_allocated_bytes=peak, peak_above_start_bytes=peak - start)
+    record.update(projection_layers=len(projections) // 2, sketch_kv=totals)
+    return (*images, final), record
+
+
+def one(args, models, pair, mask, heads, expected, arm, timed):
+    torch.cuda.synchronize()
+    start = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    pictures, record = render_case(args, models, pair, mask, heads, arm, timed)
+    torch.cuda.synchronize()
+    peak = torch.cuda.max_memory_allocated()
+    for name, picture in zip(IMAGES, pictures):
+        shared.exact(picture, expected[name], (pair['case_id'], arm, name))
+    record.update(peak_allocated_bytes=peak, peak_above_start_bytes=peak - start)
     return record
 
 
@@ -145,13 +152,130 @@ def benchmark(args, archives):
         optimizer_updates=0, environment=environment()))
 
 
+def quality_inputs(prior):
+    args, rows, features, archives = shared.setup(prior)
+    timing = args.run.parent / RUN
+    assert tail.sha(timing / 'review.zip') == TIMING_SHA
+    manifest = tail.read(timing / 'review_manifest.json')
+    checked = shared.fusion.read_checked
+    run = checked(timing / 'protocol.json', manifest['protocol.json'])
+    qualified = checked(timing / 'qualification.json', manifest['qualification.json'])
+    latency = checked(timing / 'latency.json', manifest['latency.json'])
+    pairs = args.pairs['test64']
+    selected = [row for cat in tail.distill.CATEGORIES for row in [p for p in pairs if p['category'] == cat][:2]]
+    assert run['pairs'] == [dict(case=p['case_id'], category=p['category']) for p in selected]
+    assert run['source_protocol_sha256'] == args.source_sha and run['heads'] == args.heads
+    assert run['sampler'] == args.protocol['sampler'] and run['base_sha256'] == init.BASE_SHA
+    assert run['batch'] == 1 and run['job_id'] == '128385' and run['f68_sha256'] == tail.CHECKPOINT_SHA
+    assert qualified['exact_images'] and latency['exact_images'] and latency['pairs'] == len(selected) == 8
+    assert [r['case_id'] for r in qualified['rows']] == [p['case_id'] for p in selected]
+    for pair in pairs:
+        assert tail.sha(args.data / pair['gt']) == args.gt_hashes[pair['case_id']]
+    args.run = timing / 'quality64'
+    return args, rows, features, archives, {r['case_id']: r['audit'] for r in qualified['rows']}
+
+
+@torch.no_grad()
+def quality64(prior, check):
+    args, rows, features, archives, reused = quality_inputs(prior)
+    if check:
+        shared.recompose(args, archives, write_edits=False)
+        print('SKETCH_KV_SCORE_PRECHECK', len(rows), len(reused), flush=True)
+        return
+    if (args.run / 'review.zip').is_file():
+        manifest = tail.read(args.run / 'review_manifest.json')
+        assert all(tail.sha(args.run / name) == digest for name, digest in manifest.items())
+        return
+
+    progress = args.run / 'cases'
+    progress.mkdir(parents=True, exist_ok=True)
+    protocol_path = args.run / 'protocol.json'
+    protocol = dict(pairs=[dict(case_id=r['case_id'], category=r['category']) for r in rows],
+                    source_protocol_sha256=args.source_sha, timing_review_sha256=TIMING_SHA,
+                    base_sha256=init.BASE_SHA, heads=args.heads, sampler=args.protocol['sampler'], batch=1,
+                    verified_in_128385=list(reused), optimizer_updates=0)
+    if protocol_path.is_file():
+        assert tail.read(protocol_path) == protocol
+    else:
+        tail.write(protocol_path, protocol)
+    digest = tail.sha(protocol_path)
+    pairs = args.pairs['test64']
+    models = None
+    if any(case not in reused and not (progress / (case + '.json')).exists() for case in archives):
+        assert torch.cuda.device_count() == 1 and torch.cuda.get_device_name() == 'NVIDIA A30'
+        assert tail.sha(args.base_checkpoint) == init.BASE_SHA
+        models = init.load(args)
+        assert args.original == args.original_model
+        models[1].set_progress_bar_config(disable=True)
+        heads = shared.get_heads(args, models)
+        assert tuple(init.head_hash(h) for h in heads) == (args.heads['A'], args.heads['gated_f68'])
+
+    records, edits = [], {}
+    for pair, row in zip(pairs, rows):
+        case = pair['case_id']
+        saved = progress / (case + '.json')
+        candidate = args.run / 'edited_images' / (case + '.png')
+        if saved.is_file():
+            record = tail.read(saved)
+            assert (record['protocol_sha256'], record['case_id']) == (digest, case)
+        else:
+            changed = dict.fromkeys(IMAGES, 0)
+            png = row['pngs'][shared.CONTROL]
+            if case in reused:
+                audit = reused[case]
+            else:
+                mask = tail.case_mask(args, pair)
+                pictures, audit = render_case(args, models, pair, mask, heads, CACHED, timed=False)
+                for name, picture in zip(IMAGES, pictures):
+                    expected = np.asarray(tail.rgb(archives[case][name]))
+                    assert picture.shape == expected.shape
+                    changed[name] = int(np.count_nonzero(np.any(picture != expected, axis=2)))
+                if changed[shared.CONTROL]:
+                    shared.ft.fused.save_png(candidate, pictures[-1])
+                    png = tail.sha(candidate)
+            record = dict(case_id=case, category=pair['category'], protocol_sha256=digest,
+                          from_128385=case in reused, changed_rgb_pixels=changed, final_png_sha256=png,
+                          audit=audit)
+            tail.write(saved, record)
+        if record['changed_rgb_pixels'][shared.CONTROL]:
+            assert tail.sha(candidate) == record['final_png_sha256']
+            edits[case] = candidate
+        else:
+            assert record['final_png_sha256'] == row['pngs'][shared.CONTROL]
+        records.append(record)
+        print('SKETCH_KV_SCORE_VERIFIED', len(records), 'of', len(pairs), 'changed', len(edits), flush=True)
+
+    if models is not None:
+        assert tail.tensor_set(models[-1]) == args.original_model['frozen_model_hashes']
+        assert tuple(init.head_hash(h) for h in heads) == (args.heads['A'], args.heads['gated_f68'])
+    result, per_pair, pool = shared.quality.evaluate(args, rows, features, edits,
+        candidate=CACHED, controls=('off', 'on', 'blend', shared.CONTROL))
+    groups = result['groups']['all']
+    compared = {name: init.metrics_from_group(groups, name) for name in ('off', shared.CONTROL, CACHED)}
+    result.update(summary=compared, acceptance=init.gates(groups, CACHED),
+                  exact_final_pairs=len(rows) - len(edits),
+                  exact_five_image_pairs=sum(not any(r['changed_rgb_pixels'].values()) for r in records),
+                  prior_pairs=len(reused), new_pairs=len(rows) - len(reused),
+                  job_id=os.environ.get('SLURM_JOB_ID'), optimizer_updates=0)
+    tail.write(args.run / 'pixel_checks.json', records)
+    tail.write(args.run / 'per_pair.json', per_pair)
+    np.savez_compressed(args.run / 'pool3.npz', **pool)
+    tail.write(args.run / 'metrics.json', result)
+    init.fid.pack(args.run, ['protocol.json', 'pixel_checks.json', 'per_pair.json', 'pool3.npz', 'metrics.json'])
+    print('SKETCH_KV_SCORE_COMPLETE', tail.sha(args.run / 'review.zip'), flush=True)
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('prior', type=Path)
     cli.add_argument('--check', action='store_true')
+    cli.add_argument('--quality64', action='store_true')
     opt = cli.parse_args()
     cv2.setNumThreads(1)
     torch.set_num_threads(int(os.environ.get('SLURM_CPUS_PER_TASK', '4')))
+    if opt.quality64:
+        quality64(opt.prior, opt.check)
+        return
     args, archives, pairs = setup(opt.prior)
     if opt.check:
         shared.recompose(args, archives, write_edits=False)
