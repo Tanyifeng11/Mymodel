@@ -63,14 +63,14 @@ def load(args, frozen_run):
 
 
 @torch.no_grad()
-def evaluate(args, rows, features, edits):
+def evaluate(args, rows, features, edits, *, candidate='rms', controls=ARMS):
     """返回七项和纹理汇总、逐对记录、Pool3 特征。差值可从同一结果表计算。"""
     pairs = args.pairs['test64']
     ids = [p['case_id'] for p in pairs]
     assert ids == [row['case_id'] for row in rows] and set(edits).issubset(ids)
-    scored = [dict(row, **{field: dict(row[field], rms=row[field]['fusion']) for field in FIELDS})
+    scored = [dict(row, **{field: dict(row[field], **{candidate: row[field]['fusion']}) for field in FIELDS})
               for row in rows]
-    pool = dict(features, rms=features['fusion'].copy())
+    pool = dict(features, **{candidate: features['fusion'].copy()})
     changed = [i for i, case in enumerate(ids) if case in edits]
     if changed:
         assets = args.protocol['metric_assets']
@@ -93,19 +93,19 @@ def evaluate(args, rows, features, edits):
                 mask = tail.case_mask(args, pair)
                 core = roi.regions(mask, 20)[0]
                 assert int(core.sum()) == row['interior_px']
-                row['pngs']['rms'] = tail.sha(path)
-                row['scores']['rms'] = tail.image_scores(prediction, truth, path, target, mask)
-                row['texture']['rms'] = tail.appearance(rgb, roi.lab(real), core)
+                row['pngs'][candidate] = tail.sha(path)
+                row['scores'][candidate] = tail.image_scores(prediction, truth, path, target, mask)
+                row['texture'][candidate] = tail.appearance(rgb, roi.lab(real), core)
                 predictions.append(rgb)
                 targets.append(real)
 
             fake, real = roi.tensors(predictions), roi.tensors(targets)
-            pool['rms'][indices] = inception(fake)[0].flatten(1).numpy()
+            pool[candidate][indices] = inception(fake)[0].flatten(1).numpy()
             distances = lpips(fake * 2 - 1, real * 2 - 1).flatten().tolist()
             for i, distance in zip(indices, distances):
-                scored[i]['scores']['rms']['lpips'] = distance
+                scored[i]['scores'][candidate]['lpips'] = distance
 
     assert all(value.shape == (len(rows), 2048) and np.isfinite(value).all() for value in pool.values())
-    result = single.fusion.summarize(scored, pool, (*ARMS, 'rms'))
-    result.update(pairs=len(rows), rms_edited_cases=[ids[i] for i in changed])
+    result = single.fusion.summarize(scored, pool, (*controls, candidate))
+    result.update(pairs=len(rows), **{candidate + '_edited_cases': [ids[i] for i in changed]})
     return result, scored, pool
