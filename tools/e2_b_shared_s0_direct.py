@@ -206,7 +206,7 @@ def direct_images(args, models, pair, mask, a, start):
         net.adapter.clear()
 
 
-def render(args, models, pair, mask, heads, mode, timed):
+def render(args, models, pair, mask, heads, mode, timed, *, reference_projections=None):
     core, pipe, net = models[:3]
     a, start, single_b = heads
     stage = Stages(timed)
@@ -233,6 +233,8 @@ def render(args, models, pair, mask, heads, mode, timed):
         torch.cuda.synchronize()
         begin = perf_counter_ns()
     with ExitStack() as stack:
+        if reference_projections is not None:
+            stack.enter_context(reference_projections)
         stack.enter_context(patch.object(pipe.unet, 'forward', count_unet))
         stack.enter_context(patch.object(pipe.vae, 'decode', measure_decode))
         stack.enter_context(patch.object(pipe.scheduler, 'step', count_step))
