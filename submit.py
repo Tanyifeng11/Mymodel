@@ -28,6 +28,7 @@ RESTARTABLE = {"TIMEOUT", "NODE_FAIL", "BOOT_FAIL", "PREEMPTED"}
 UNI_SHA = "0379600297ad8840bc84d35c4d911d1e708b519e84ee6a5a0e570365ee64a5a9"
 RUN = "run-20261129"
 GPU_COUNT = 4
+SCORE_GPUS = 1
 HERE = Path(__file__).resolve().parent
 
 
@@ -286,7 +287,7 @@ def job_command(model, stage, suite):
     if stage == "render":
         return worker("render"), GPU_COUNT, 96
     if stage == "score":
-        return worker("score"), GPU_COUNT, 20
+        return worker("score"), SCORE_GPUS, 20
     archive = command(Path.home()/".conda/envs/Mymodel/bin/python", suite/"archive_results.py")
     target = shlex.quote(str(root_for(model)/("transfer-"+RUN)))
     return f"if test -d {target}; then {archive} verify {target}; else {archive} pack {model}; fi", 0, 12
@@ -294,7 +295,9 @@ def job_command(model, stage, suite):
 
 def start_one(args, path, data, model, stage):
     item = data["models"][model]
-    suite = worktree(model, item["revision"])
+    # Scoring and archiving can update independently of the pinned model recipe.
+    rev = args.results_revision if stage in ("score", "archive") else item["revision"]
+    suite = worktree(model, rev)
     wrap, gpus, hours = job_command(model, stage, suite)
     if stage == "render":
         hours = args.render_hours
@@ -304,9 +307,9 @@ def start_one(args, path, data, model, stage):
     token = uuid.uuid4().hex[:10]
     name = f"bf3-{model[:3]}-{stage}-{token}"
     env = ["ALL", "BF_SUITE="+str(suite)]
-    if gpus:
+    if stage.startswith("train") or stage == "smoke":
         env.append(f"BF_TRAIN_GPUS={GPU_COUNT}")
-    entry = {"name": name, "id": None, "revision": item["revision"],
+    entry = {"name": name, "id": None, "revision": rev,
              "submitted": now(), "state": "SUBMITTING", "source":"controller"}
     entry["requested_gpus"] = gpus
     if stage.startswith("train"):
@@ -327,7 +330,7 @@ def start_one(args, path, data, model, stage):
     if gpus:
         opts += ["--gres=gpu:" + (args.gres_type+":" if args.gres_type else "") + str(gpus)]
         check_gpu = command("bash", "-c", 'IFS=, read -ra cards <<< "${CUDA_VISIBLE_DEVICES:?}"; '
-                            f'[[ ${{#cards[@]}} -eq {GPU_COUNT} ]] || {{ echo "Expected four allocated GPUs" >&2; exit 2; }}')
+                            f'[[ ${{#cards[@]}} -eq {gpus} ]] || {{ echo "Expected {gpus} allocated GPU(s)" >&2; exit 2; }}')
         wrap = check_gpu + " && " + wrap
     jobs = item["jobs"].setdefault(stage, [])
     jobs.append(entry)
@@ -368,15 +371,16 @@ def start_one(args, path, data, model, stage):
     print(f"{now()} {model}/{stage} {entry['state']} {entry.get('id')}", flush=True)
 
 
-def replace_pending_with_two(args, path, data, queue, history):
-    old_id = args.replace_pending_with_two
+def replace_pending_gpu_job(args, path, data, queue, history, old_id, gpus):
     matches = [(model, stage, attempts) for model, item in data["models"].items()
                for stage, attempts in item["jobs"].items()
                if any(job.get("id") == old_id for job in attempts)]
     if len(matches) != 1:
         raise ValueError(f"Expected a tracked job for {old_id}")
     model, stage, attempts = matches[0]
-    if stage != "render" and (model == "controlnet" or not stage.startswith("train")):
+    if gpus == 1 and stage != "score":
+        raise ValueError("The one-GPU replacement applies to a formal scoring job")
+    if gpus == 2 and stage != "render" and (model == "controlnet" or not stage.startswith("train")):
         raise ValueError("Two GPUs are supported here for rendering or paired training")
     old = next(job for job in attempts if job.get("id") == old_id)
     latest = attempts[-1]
@@ -392,14 +396,14 @@ def replace_pending_with_two(args, path, data, queue, history):
         if stage == "render":
             wrap = "BF_RENDER_SHARDS=2 " + wrap
         logs = root_for(model) / RUN / "logs"
-        latest = dict(name=old["name"]+"-2g", id=None, revision=rev, submitted=now(),
-                      state="SUBMITTING", source="two-GPU replacement", requested_gpus=2, replaces=old_id)
+        latest = dict(name=f"{old['name']}-{gpus}g", id=None, revision=rev, submitted=now(),
+                      state="SUBMITTING", source="GPU replacement", requested_gpus=gpus, replaces=old_id)
         if stage.startswith("train"):
-            latest["train_gpus"] = 2
+            latest["train_gpus"] = gpus
         attempts.append(latest)
         save(path, data)
         proc = subprocess.run([
-            "sbatch", "--parsable", "--hold", "--nodes=1", "--ntasks=1", "--gres=gpu:A30:2",
+            "sbatch", "--parsable", "--hold", "--nodes=1", "--ntasks=1", f"--gres=gpu:A30:{gpus}",
             "--account="+fields["Account"], "--qos="+fields["QOS"], "--partition="+fields["Partition"],
             "--cpus-per-task="+fields["NumCPUs"], "--mem="+fields["MinMemoryNode"], "--time="+fields["TimeLimit"],
             "--chdir="+fields["WorkDir"], "--job-name="+latest["name"], "--output="+str(logs/(stage+"-%j.log")),
@@ -410,18 +414,19 @@ def replace_pending_with_two(args, path, data, queue, history):
                     term in proc.stderr.lower() for term in ("socket", "timeout", "communication", "connection")):
                 attempts.pop()
                 save(path, data)
-            raise ValueError(proc.stderr.strip() or "Two-GPU submission did not return a job ID")
+            raise ValueError(proc.stderr.strip() or "Replacement submission did not return a job ID")
         jid = proc.stdout.strip().split(";")[0]
         if not jid.isdigit():
             raise ValueError("Could not confirm new job ID; run the same replacement command to reconcile")
         latest.update(id=jid, state="SUBMITTED")
         save(path, data)
-    elif latest.get("replaces") != old_id or status_of(latest, queue, history) != "PENDING":
+    elif (latest.get("replaces") != old_id or latest.get("requested_gpus") != gpus or
+          status_of(latest, queue, history) != "PENDING"):
         raise ValueError(f"Cannot replace {old_id}: the current attempt is {latest.get('id')}")
 
     new_id = latest["id"]
     new_job = checked("squeue", "-h", "-j", new_id, "-o", "%T|%b|%r")
-    if new_job != "PENDING|gres:gpu:A30:2|JobHeldUser":
+    if new_job != f"PENDING|gres:gpu:A30:{gpus}|JobHeldUser":
         raise ValueError(f"Unexpected state for replacement {new_id}: {new_job}")
     old_job = checked("squeue", "-h", "-u", getpass.getuser(), "-o", "%i|%T|%r").splitlines()
     original = next((row for row in old_job if row.split("|", 1)[0] == old_id), None)
@@ -432,7 +437,7 @@ def replace_pending_with_two(args, path, data, queue, history):
     old["state"] = "CANCELLED"
     save(path, data)
     checked("scontrol", "release", new_id)
-    print(f"{model}/{stage}: {old_id} -> {new_id}, 2 A30 GPUs", flush=True)
+    print(f"{model}/{stage}: {old_id} -> {new_id}, {gpus} A30 GPU(s)", flush=True)
 
 
 def request_retry(args, data, queue, history):
@@ -533,7 +538,10 @@ def tick(args, path):
             matches[0].update(state="SUBMIT_REJECTED", error="Operator confirmed no allocation "+now())
             args.confirm_not_submitted = None
         if args.replace_pending_with_two:
-            replace_pending_with_two(args, path, data, queue, history)
+            replace_pending_gpu_job(args, path, data, queue, history, args.replace_pending_with_two, 2)
+            return 0
+        if args.replace_pending_score_with_one:
+            replace_pending_gpu_job(args, path, data, queue, history, args.replace_pending_score_with_one, SCORE_GPUS)
             return 0
         request_retry(args, data, queue, history)
         if not args.status and not data.get("strict_four_gpu_revision"):
@@ -551,7 +559,7 @@ def tick(args, path):
                 item["workflow_error"] = {"stage":position, "detail":str(exc)}
             record = stage_record(item, position)
             statuses[model] = {"stage":position, "status":status, "job_id":record.get("id") if record else None,
-                               "revision":item["revision"]}
+                               "revision":record["revision"] if record else item["revision"]}
             if record and status in FAILED | {"SUBMISSION_UNCERTAIN","DUPLICATE_NAME","SMOKE_RECEIPT_MISSING",
                                              "TRAIN_RECEIPT_INCOMPLETE"}:
                 statuses[model].update(error=record.get("error") or record.get("exit_code"),
@@ -604,6 +612,8 @@ def main():
                         help="Enroll four garment categories, requesting exactly four GPUs for every new GPU job")
     repair.add_argument("--replace-pending-with-two", metavar="JOB_ID",
                         help="Replace one held rendering or paired training job using a compatible two-GPU revision")
+    repair.add_argument("--replace-pending-score-with-one", metavar="JOB_ID",
+                        help="Replace one held four-GPU formal scoring job with a single-GPU job")
     p.add_argument("--confirm-not-submitted", metavar="EXACT_JOB_NAME",
                    help="Resolve an ambiguous submission ONLY after operator verification it never ran")
     p.add_argument("--partition", default="gpu")
@@ -614,12 +624,13 @@ def main():
     args = p.parse_args()
     if not 180 <= args.interval <= 300:
         p.error("--interval must be between 180 and 300 seconds")
-    if args.replace_pending_with_two and (args.watch or args.status or not args.revision or
-                                          not args.replace_pending_with_two.isdigit()):
-        p.error("Use --once --replace-pending-with-two JOB_ID --revision with an exact two-GPU compatible revision")
+    replacing = args.replace_pending_with_two or args.replace_pending_score_with_one
+    if replacing and (args.watch or args.status or not args.revision or not replacing.isdigit()):
+        p.error("Use --once with an exact job ID and compatible --revision for a replacement")
     if args.status and (args.retry or args.repair_smoke or args.update_unstarted or args.adopt_four or args.confirm_not_submitted):
         p.error("Use --once for state repairs")
     path = root_for("controlnet") / RUN / "workflow-state.json"
+    args.results_revision = revision("HEAD")
     while True:
         try:
             result = tick(args, path)

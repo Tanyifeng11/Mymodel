@@ -111,7 +111,7 @@ def extract_chunk(shared, args, records, models):
     dataset = shared.ArchivedPairs(records, args.scorer_dir / "garment_mask_utils.py")
     loader = torch.utils.data.DataLoader(dataset, batch_size=args.batch_size,
                  num_workers=args.workers, shuffle=False, collate_fn=shared.collate,
-                 multiprocessing_context="spawn" if args.workers and args.world > 1 else None)
+                 multiprocessing_context="spawn" if args.workers and args.device.startswith("cuda") else None)
     scored, features, targets = [], [], []
     with torch.inference_mode():
         for metrics, gen, gt in loader:
@@ -171,18 +171,19 @@ def bind_worker(args):
     args.world = world = int(os.getenv("WORLD_SIZE", "1"))
     if args.device == "cpu" and args.smoke and world == 1:
         return 0, {"rank":0, "device":"cpu", "name":"CPU", "node":socket.gethostname()}
-    if not (args.device == "cuda" and torch.cuda.is_available() and world == 4 and
-            int(os.getenv("LOCAL_WORLD_SIZE", "0")) == 4 and rank == local and
-            0 <= rank < 4 and torch.cuda.device_count() == 4):
-        raise ValueError("Use torchrun --standalone --nproc_per_node=4 on four visible GPUs with --device cuda")
+    if not (args.device == "cuda" and torch.cuda.is_available() and world in (1, 4) and
+            int(os.getenv("LOCAL_WORLD_SIZE", "1")) == world and rank == local and
+            0 <= rank < world and torch.cuda.device_count() == world):
+        raise ValueError("Use one visible GPU or launch one process per GPU on a single four-GPU node")
     torch.cuda.set_device(local)
     args.device = f"cuda:{local}"
     # Only metadata and synchronization travel over Gloo. All model forwards run
     # on the assigned CUDA device; large feature arrays are shared via atomic chunk files.
-    dist.init_process_group("gloo", timeout=datetime.timedelta(hours=6))
+    if world > 1:
+        dist.init_process_group("gloo", timeout=datetime.timedelta(hours=6))
     visible = os.getenv("CUDA_VISIBLE_DEVICES", "").split(",")
     return rank, {"rank":rank, "device":args.device, "name":torch.cuda.get_device_name(local),
-                  "visible_id":visible[local] if len(visible)==4 else str(local),
+                  "visible_id":visible[local] if len(visible) == world and visible[local] else str(local),
                   "node":socket.gethostname(), "job_id":os.getenv("SLURM_JOB_ID")}
 
 
@@ -198,7 +199,7 @@ def register(shared, args, population, workers):
         "population_sha256": population, "source_image_root": str(args.images.resolve()),
         "mask_sha256": MASKS, "scorer_sha256": SCORER, "suite_score_sha256": sha(__file__),
         "weights_sha256": weights, "geometry_wh": [384, 512], "device": args.device.split(":")[0],
-        "gpu": workers[0]["name"] if args.world > 1 else None,
+        "gpu": workers[0]["name"] if args.device.startswith("cuda") else None,
         "feature_workers": args.world, "feature_devices": [w["name"] for w in workers],
         "partition": "contiguous manifest intervals; global FID and KID on the ordered union",
         "batch_size": args.batch_size, "tf32": False, "kernel_block_size": args.kernel_block_size,
@@ -416,7 +417,7 @@ def main():
               default=Path.home() / "BF-Fashion-/eval_output/existing_metrics_20261127_y8OWMr")
     parser.add_argument("--torch-home", type=Path, default=Path.home() / "MAGDiff/models/torch")
     parser.add_argument("--device", choices=("cuda","cpu"), default="cuda",
-                        help="Four-rank CUDA; explicit CPU is for single-process diagnostic smoke only")
+                        help="CUDA for formal scoring; CPU is available for diagnostic smoke only")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--kernel-block-size", type=int, default=256)

@@ -128,9 +128,15 @@ PY
     exit "$status"
 fi
 score_args=()
-if $small; then score_args+=(--smoke); fi
-if (( visible != 4 )); then echo 'Scoring requires four visible GPUs' >&2; exit 2; fi
-exec "$py" -m torch.distributed.run --standalone --nproc_per_node=4 \
+score_runner=()
+score_gpus=1
+if $small; then
+    score_args+=(--smoke)
+    score_runner=(-m torch.distributed.run --standalone --nproc_per_node=4)
+    score_gpus=4
+fi
+if (( visible != score_gpus )); then echo "$stage requires $score_gpus visible GPU(s)" >&2; exit 2; fi
+exec "$py" "${score_runner[@]}" \
     "$suite/score.py" --manifest "$manifests/${prefix}test_four.jsonl" \
     --images "$out/images" --output "$out/scores" --model "$label" \
     --device cuda "${score_args[@]}"
