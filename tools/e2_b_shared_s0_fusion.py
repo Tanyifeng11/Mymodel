@@ -196,6 +196,26 @@ def recompose(args, archives, write_edits):
 
 
 def score_three(args, rows, features, archives):
+    scores, per_pair, pool_path = (args.run / name for name in ('metrics.json', 'per_pair.json', 'pool3.npz'))
+    if all(p.is_file() for p in (scores, per_pair, pool_path)):
+        result, scored = tail.read(scores), tail.read(per_pair)
+        assert result['pairs'] == len(scored) == len(rows)
+        assert [r['case_id'] for r in scored] == [r['case_id'] for r in rows]
+        assert result['replacement_pass'] == all(result['replacement_checks'].values())
+        edits = {case: args.run / 'three_images' / (case + '.png') for case in result[THREE + '_edited_cases']}
+        for archived, original_row in zip(scored, rows):
+            for field in quality.FIELDS:
+                assert all(archived[field][k] == v for k, v in original_row[field].items())
+            case = archived['case_id']
+            if case in edits:
+                assert tail.sha(edits[case]) == archived['pngs'][THREE]
+        with np.load(pool_path, allow_pickle=False) as pool:
+            assert pool[THREE].shape == (len(rows), 2048) and np.isfinite(pool[THREE]).all()
+            for arm, vectors in features.items():
+                np.testing.assert_array_equal(pool[arm], vectors)
+        print('SHARE_THREE_REUSED', len(scored), len(edits), flush=True)
+        return result, edits
+
     edits = recompose(args, archives, write_edits=True)
     print('SHARE_ARCHIVE_RGB_EXACT', len(rows), 'offline_changed', len(edits), flush=True)
     result, scored, pool = quality.evaluate(args, rows, features, edits, candidate=THREE, controls=tuple(ARCHIVED))
@@ -209,9 +229,9 @@ def score_three(args, rows, features, archives):
                   original_eight_gate=init.gates(g, THREE),
                   delta_vs_four={k: three[k] - base[k] for k in three},
                   structure_relative_tolerance=tol, new_diffusion_images=0)
-    tail.write(args.run / 'metrics.json', result)
-    tail.write(args.run / 'per_pair.json', scored)
-    np.savez_compressed(args.run / 'pool3.npz', **pool)
+    tail.write(per_pair, scored)
+    np.savez_compressed(pool_path, **pool)
+    tail.write(scores, result)
     print('SHARE_THREE_SCORED', len(rows), checks, flush=True)
     return result, edits
 
@@ -239,7 +259,7 @@ def benchmark_case(args, models, pair, mask, a, start, mode):
             images, generation = original.timed(original.four_images, args, models, pair, mask, a, start, cuda=True)
         else:
             images, generation = original.timed(shared_images, args, models, pair, mask, a, start,
-                                                skip_full=mode == THREE, cuda=True)
+                                                mode == THREE, cuda=True)
     fused, merge = original.timed(original.fuse, images, mask)
     assert (unet_calls, len(events)) == COUNTS[mode], (mode, unet_calls, len(events))
     row = dict(generation_ms=generation, vae_decode_gpu_ms=sum(b.elapsed_time(e) for b, e in events),
