@@ -20,7 +20,7 @@ REFERENCE = epoch20.ROOT
 TRAIN_SHA = "bbbdc97a52b6dd2e4b793cd720e5db0c9641efef2a2633b0d527b54c586b7d12"
 SEED = 42
 WORLD = 2
-ACCUMULATION = 4
+BATCH_SIZE = 8
 EPOCH_STEPS = 5673
 TOTAL_STEPS = 20 * EPOCH_STEPS
 ARMS = {"base": (0.0, 0.0), "outside": (0.0, 0.03816244801608925), "inside": (0.10, 0.0)}
@@ -51,7 +51,7 @@ def prepare(root):
         arms={name: dict(body=body, rest=rest) for name, (body, rest) in ARMS.items()},
         trainable=reference["trainable"], frozen=reference["frozen"],
         optimizer=reference["optimizer"], precision=reference["precision"], dropout=reference["dropout"],
-        seed=SEED, world=WORLD, effective_batch=WORLD * ACCUMULATION,
+        seed=SEED, world=WORLD, effective_batch=BATCH_SIZE,
         epochs=20, updates=TOTAL_STEPS,
         phase_schedule=[dict(end_step=end, initial_lrs=list(lrs), warmup=warmup,
                              floor=0.1 if end == TOTAL_STEPS else 0.0) for end, lrs, warmup in PHASES],
@@ -100,8 +100,10 @@ def train(root, arm, smoke_steps):
     if (config["revision"] != revision() or config["source_sha256"] != sha(__file__) or
             sha(config["training_manifest"]) != TRAIN_SHA):
         raise ValueError("The training checkout or Train-Gen manifest differs from the registration")
-    assert int(os.environ["WORLD_SIZE"]) == WORLD
-    assert int(os.environ["LOCAL_WORLD_SIZE"]) == WORLD and torch.cuda.device_count() == WORLD
+    world = 1 if smoke_steps else WORLD
+    accumulation = BATCH_SIZE // world
+    assert int(os.environ["WORLD_SIZE"]) == world
+    assert int(os.environ["LOCAL_WORLD_SIZE"]) == world and torch.cuda.device_count() == world
     folder = root / ("smoke" if smoke_steps else "training") / arm
     folder.mkdir(parents=True, exist_ok=True)
     limit = smoke_steps or TOTAL_STEPS
@@ -112,7 +114,7 @@ def train(root, arm, smoke_steps):
         assert result["updates"] == limit and result["arm"] == arm and result["protocol_sha256"] == protocol_sha
         assert sha(final) == result["checkpoint_sha256"]
         return
-    acc = Accelerator(mixed_precision="bf16", gradient_accumulation_steps=ACCUMULATION,
+    acc = Accelerator(mixed_precision="bf16", gradient_accumulation_steps=accumulation,
                       kwargs_handlers=[DistributedDataParallelKwargs(find_unused_parameters=True)])
     torch.cuda.set_device(acc.local_process_index)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -133,7 +135,7 @@ def train(root, arm, smoke_steps):
     step, stream, saved_schedule, saved_phase, streams = 0, "0" * 64, None, None, None
     if latest.exists():
         state = torch.load(latest, map_location="cpu", weights_only=False)
-        assert state["arm"] == arm and state["protocol_sha256"] == protocol_sha
+        assert state["arm"] == arm and state["protocol_sha256"] == protocol_sha and state["world"] == world
         network.load_state_dict(state["network"], strict=True)
         optimizer.load_state_dict(state["optimizer"])
         assert optimizer.state
@@ -146,14 +148,14 @@ def train(root, arm, smoke_steps):
     if acc.is_main_process:
         trim_log(folder / "training_log.csv", step)
         write(folder / f"start-{os.environ.get('SLURM_JOB_ID', 'manual')}-{step}.json",
-              dict(arm=arm, step=step, optimizer_entries=len(optimizer.state),
+              dict(arm=arm, step=step, world=world, optimizer_entries=len(optimizer.state),
                    initialization=pipe.initialization_audit, gpu=torch.cuda.get_device_name()))
     dataset = JointTextureDataset(
         config["training_manifest"], pipe.tokenizer, str(PROJECT.parent / "datasets/BF/training"),
         width=384, height=512, texture_preprocess_mode="plain_resize", mask_cache=str(joint.core.MASKS))
-    sampler = DistributedSampler(dataset, num_replicas=WORLD, rank=acc.process_index, seed=SEED, drop_last=False)
+    sampler = DistributedSampler(dataset, num_replicas=world, rank=acc.process_index, seed=SEED, drop_last=False)
     loader = DataLoader(dataset, batch_size=1, sampler=sampler, num_workers=2, pin_memory=True)
-    assert len(loader) == ACCUMULATION * EPOCH_STEPS
+    assert len(loader) == accumulation * EPOCH_STEPS
     style = VGGGramStyleLoss().to(acc.device).eval().requires_grad_(False)
     body_weight, rest_weight = ARMS[arm]
     # Accelerate wraps the optimizer, but each historical schedule is applied once per global update.
@@ -163,19 +165,21 @@ def train(root, arm, smoke_steps):
     start_time = time.monotonic()
 
     def save(phase, scheduler):
-        rngs, streams = [None] * WORLD, [None] * WORLD
-        torch.distributed.all_gather_object(rngs, rng.get_state().cpu())
-        torch.distributed.all_gather_object(streams, stream)
+        rngs, streams = [rng.get_state().cpu()], [stream]
+        if world > 1:
+            rngs, streams = [None] * world, [None] * world
+            torch.distributed.all_gather_object(rngs, rng.get_state().cpu())
+            torch.distributed.all_gather_object(streams, stream)
         if acc.is_main_process:
             weights = {name: tensor.detach().cpu() for name, tensor in acc.unwrap_model(network).state_dict().items()}
             temporary = folder / "latest.tmp"
             torch.save(dict(network=weights, optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(),
                             rngs=rngs, streams=streams, arm=arm, protocol_sha256=protocol_sha,
-                            step=step, phase=phase, world=WORLD), temporary)
-            temporary.replace(latest)
-            if step == PHASES[0][0]:
+                            step=step, phase=phase, world=world), temporary)
+            if not smoke_steps and step == PHASES[0][0]:
                 archived = read(joint.ROOT / "audit/data_streams.json")
                 assert archived["step"] == step and streams == archived["streams"]
+            temporary.replace(latest)
         acc.wait_for_everyone()
         return streams
 
@@ -191,7 +195,7 @@ def train(root, arm, smoke_steps):
             epoch, offset = divmod(step, EPOCH_STEPS)
             sampler.set_epoch(epoch)
             for micro, batch in enumerate(loader):
-                if micro < offset * ACCUMULATION:
+                if micro < offset * accumulation:
                     continue
                 batch = {key: value.to(acc.device) for key, value in batch.items()}
                 with acc.accumulate(network):
@@ -231,7 +235,7 @@ def train(root, arm, smoke_steps):
                         if first:
                             writer.writeheader()
                         writer.writerow(record)
-                if step % 1000 == 0 or step % EPOCH_STEPS == 0 or step == limit:
+                if step == 3 or step % 1000 == 0 or step % EPOCH_STEPS == 0 or step == limit:
                     streams = save(phase, scheduler)
                 if step == min(end, limit):
                     break
@@ -249,7 +253,7 @@ def train(root, arm, smoke_steps):
             staged.replace(final)
         assert streams is not None
         write(receipt, dict(arm=arm, updates=limit, epochs=20 if not smoke_steps else None,
-                            streams=streams, effective_batch=8, seed=SEED, world=WORLD,
+                            streams=streams, effective_batch=BATCH_SIZE, seed=SEED, world=world,
                             protocol_sha256=protocol_sha, checkpoint_sha256=sha(final),
                             revision=revision(), job_id=os.environ.get("SLURM_JOB_ID"), smoke=bool(smoke_steps)))
         print("TRAIN COMPLETE", arm, limit, flush=True)

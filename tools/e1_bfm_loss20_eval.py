@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 import csv
+import hashlib
 from importlib.metadata import version
 import json
 import math
@@ -31,11 +32,10 @@ ASSETS = {
     CLIP_WEIGHTS: "40d365715913c9da98579312b702a82c18be219cc2a73407c4526f58eba950af",
 }
 METRICS = ("tcf_lab", "contour_f1", "silhouette_iou", "leak", "lpips", "cs_x100")
+SHARDS = 2
 
 
 def registered():
-    import hashlib
-
     if sha(MANIFEST) != MANIFEST_SHA:
         raise ValueError("Official four-category test manifest differs")
     prompts = read(MANIFEST.parent / "registration_four.json")["class_prompts"]
@@ -87,7 +87,7 @@ def checked_checkpoint(root, arm, smoke):
     return model, receipt
 
 
-def render(folder, model, receipt, rows):
+def render(images_folder, folder, model, receipt, rows, shard):
     import torch
     from tools.e1_bfm_reference_region import load_network
 
@@ -95,8 +95,8 @@ def render(folder, model, receipt, rows):
     render_record = folder / "render.json"
     if render_record.exists():
         existing = read(render_record)
-        if (existing["checkpoint_sha256"], existing["manifest_sha256"], existing["n"]) != (
-                checkpoint, MANIFEST_SHA, len(rows)):
+        if (existing["checkpoint_sha256"], existing["manifest_sha256"], existing["n"], existing["shard"]) != (
+                checkpoint, MANIFEST_SHA, len(rows), shard):
             raise ValueError("Existing rendering receipt differs")
         return
     assert torch.cuda.device_count() == 1
@@ -109,7 +109,7 @@ def render(folder, model, receipt, rows):
     network.adapter.half()
     with torch.inference_mode():
         for index, row in enumerate(rows, start=1):
-            png, meta = paths(folder, row)
+            png, meta = paths(images_folder, row)
             expected = expected_image(row, checkpoint)
             if meta.exists():
                 existing = read(meta)
@@ -140,7 +140,7 @@ def render(folder, model, receipt, rows):
         checkpoint_sha256=checkpoint, manifest_sha256=MANIFEST_SHA, n=len(rows), width=384, height=512,
         sampler="DDIM", steps=50, eta=0.0, cfg=7.0, sketch_scale=0.6, negative_prompt=" worst quality, low quality",
         branch="generator only", inputs="sketch, original swatch, category text",
-        revision=revision(), job_id=os.environ.get("SLURM_JOB_ID"),
+        revision=revision(), job_id=os.environ.get("SLURM_JOB_ID"), shard=shard,
     ))
 
 
@@ -201,7 +201,16 @@ def means(records):
     return summary
 
 
-def score(folder, receipt, rows, prompts, smoke):
+def write_scores(path, records):
+    temporary = path.with_suffix(".pending")
+    with temporary.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(records[0]))
+        writer.writeheader()
+        writer.writerows(records)
+    temporary.replace(path)
+
+
+def score(images_folder, folder, receipt, rows, prompts, smoke, shard):
     import torch
 
     csv_path = folder / "per_image.csv"
@@ -209,7 +218,8 @@ def score(folder, receipt, rows, prompts, smoke):
     if summary_path.exists():
         existing = read(summary_path)
         if (existing["checkpoint_sha256"] != receipt["checkpoint_sha256"] or existing["n"] != len(rows) or
-                existing["manifest_sha256"] != MANIFEST_SHA or existing["per_image_sha256"] != sha(csv_path) or
+                existing["manifest_sha256"] != MANIFEST_SHA or existing["shard"] != shard or
+                existing["per_image_sha256"] != sha(csv_path) or
                 existing["render_sha256"] != sha(folder / "render.json")):
             raise ValueError("Existing scoring receipt differs")
         return
@@ -225,14 +235,16 @@ def score(folder, receipt, rows, prompts, smoke):
     checkpoint = receipt["checkpoint_sha256"]
     render_facts = read(render_record)
     assert render_facts["n"] == len(rows) and render_facts["checkpoint_sha256"] == checkpoint
-    images, pairs = {}, []
+    images, latents, pairs = {}, {}, []
     for row in rows:
-        png, meta = paths(folder, row)
+        png, meta = paths(images_folder, row)
         source = read(meta)
         expected = expected_image(row, checkpoint)
         if any(value != source[key] for key, value in expected.items()) or sha(png) != source["png_sha256"]:
             raise ValueError(f"Scoring PNG or registration differs: {png}")
-        images[(row["category"], row["id"])] = (png, source["png_sha256"])
+        key = (row["category"], row["id"])
+        images[key] = (png, source["png_sha256"])
+        latents[key] = source["initial_latent_sha256"]
         pairs.append(dict(category=row["category"], product_id=row["id"], gen_path=str(png),
                           photo_path=row["target"], sketch_path=row["sketch"], swatch_path=row["swatch"]))
     paired = paired_scores(pairs)
@@ -242,19 +254,15 @@ def score(folder, receipt, rows, prompts, smoke):
         if not -100 <= cs <= 100:
             raise ValueError(f"Invalid CS for {category}/{uid}: {cs}")
         records.append(dict(category=category, product_id=uid, generated_sha256=images[category, uid][1],
-                            **geometry, cs_x100=cs))
+                            initial_latent_sha256=latents[category, uid], **geometry, cs_x100=cs))
     summary = means(records)
     counts = Counter(row["category"] for row in records)
-    assert len(records) == len(rows) and (smoke or counts == COUNTS)
-    temporary = csv_path.with_suffix(".pending")
-    with temporary.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(records[0]))
-        writer.writeheader()
-        writer.writerows(records)
-    temporary.replace(csv_path)
+    assert len(records) == len(rows) and counts == Counter(row["category"] for row in rows)
+    write_scores(csv_path, records)
     write(summary_path, dict(
         arm=receipt["arm"], smoke=smoke, epochs=receipt["epochs"], checkpoint_sha256=checkpoint,
-        evaluation="official_four_garment_categories", n=len(records), counts_by_category=dict(counts),
+        evaluation="smoke" if smoke else "official_four_garment_categories_shard",
+        shard=shard, n=len(records), counts_by_category=dict(counts),
         per_product_metrics=summary,
         per_category={category: means([row for row in records if row["category"] == category]) for category in counts},
         manifest_sha256=MANIFEST_SHA, population_sha256=PRODUCTS, per_image_sha256=sha(csv_path),
@@ -267,27 +275,83 @@ def score(folder, receipt, rows, prompts, smoke):
     print("SCORED", receipt["arm"], len(records), json.dumps(summary), flush=True)
 
 
+def merge(folder, receipt, rows, prompts):
+    records, stages, render_parts = {}, [], []
+    for shard in range(SHARDS):
+        part = folder / f"shard-{shard}"
+        summary = read(part / "summary.json")
+        render_info = read(part / "render.json")
+        csv_path = part / "per_image.csv"
+        expected = [(row["category"], row["id"]) for row in rows[shard::SHARDS]]
+        with csv_path.open(newline="", encoding="utf-8") as stream:
+            data = list(csv.DictReader(stream))
+        if (summary["arm"] != receipt["arm"] or summary["smoke"] or summary["shard"] != shard or
+                summary["cs_protocol"]["prompts"] != prompts or
+                summary["checkpoint_sha256"] != receipt["checkpoint_sha256"] or summary["n"] != len(expected) or
+                render_info["checkpoint_sha256"] != receipt["checkpoint_sha256"] or render_info["shard"] != shard or
+                summary["manifest_sha256"] != MANIFEST_SHA or summary["per_image_sha256"] != sha(csv_path) or
+                summary["render_sha256"] != sha(part / "render.json") or
+                [(row["category"], row["product_id"]) for row in data] != expected):
+            raise ValueError(f"Invalid evaluation shard: {part}")
+        for key, row in zip(expected, data):
+            records[key] = dict(row, **{name: float(row[name]) if row[name] else None for name in METRICS})
+        stages.append(summary)
+        render_parts.append(render_info)
+    records = [records[row["category"], row["id"]] for row in rows]
+    assert Counter(row["category"] for row in records) == COUNTS
+    assert all(row["cs_x100"] is not None and row["lpips"] is not None for row in records)
+
+    csv_path, render_path = folder / "per_image.csv", folder / "render.json"
+    write_scores(csv_path, records)
+    job = os.environ.get("SLURM_JOB_ID")
+    settings = {key: value for key, value in render_parts[0].items() if key not in ("shard", "n", "job_id")}
+    write(render_path, dict(settings, n=len(records), job_id=job, shards=render_parts))
+    result = {key: value for key, value in stages[0].items() if key not in ("shard", "gpu")}
+    metrics = means(records)
+    write(folder / "summary.json", dict(
+        result, evaluation="official_four_garment_categories", n=len(records), counts_by_category=COUNTS,
+        per_product_metrics=metrics,
+        per_category={category: means([row for row in records if row["category"] == category]) for category in COUNTS},
+        gpu_count=SHARDS, shard_gpus=[stage["gpu"] for stage in stages],
+        per_image_sha256=sha(csv_path), render_sha256=sha(render_path), job_id=job,
+        initial_latents_sha256=hashlib.sha256("".join(row["initial_latent_sha256"] for row in records).encode()).hexdigest(),
+    ))
+    print("FULL SCORES", receipt["arm"], len(records), json.dumps(metrics), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("check", "render", "score"))
+    parser.add_argument("stage", choices=("check", "render", "score", "merge"))
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--arm", choices=ARMS)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--shard", type=int, choices=range(SHARDS))
     args = parser.parse_args()
     if args.stage == "check":
         precheck()
         return
     if not args.arm:
         parser.error("--arm is required")
+    if args.smoke and (args.stage == "merge" or args.shard is not None):
+        parser.error("The smoke test uses one unsharded GPU")
+    if not args.smoke and args.stage != "merge" and args.shard is None:
+        parser.error("Formal rendering and scoring require a shard index")
     rows, prompts = registered()
     if args.smoke:
         rows = [next(row for row in rows if row["category"] == category) for category in prompts]
     model, receipt = checked_checkpoint(args.root, args.arm, args.smoke)
     folder = args.root / ("smoke_eval" if args.smoke else "evaluation") / args.arm
+    if args.stage == "merge":
+        merge(folder, receipt, rows, prompts)
+        return
+    part = folder
+    if args.shard is not None:
+        part = folder / f"shard-{args.shard}"
+        rows = rows[args.shard::SHARDS]
     if args.stage == "render":
-        render(folder, model, receipt, rows)
+        render(folder, part, model, receipt, rows, args.shard)
     else:
-        score(folder, receipt, rows, prompts, args.smoke)
+        score(folder, part, receipt, rows, prompts, args.smoke, args.shard)
 
 
 if __name__ == "__main__":
