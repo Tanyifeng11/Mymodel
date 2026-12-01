@@ -5,6 +5,7 @@ from collections import Counter
 import csv
 import hashlib
 import io
+import json
 import math
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ import torch
 import torch.nn.functional as F
 
 from archive_results import COUNTS, MODELS, PRODUCTS, read_json, sha
-from score import atomic, json_out
+from score import MASKS, OFFLINE_WEIGHTS, SCORER, atomic, json_out
 
 
 RUN = "run-20261129"
@@ -26,7 +27,6 @@ WEIGHTS_SHA = "40d365715913c9da98579312b702a82c18be219cc2a73407c4526f58eba950af"
 
 
 def manifest_rows(manifest):
-    import json
     rows = [json.loads(line) for line in manifest.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
     keys = [(r["category"], str(r["id"])) for r in rows]
     population = hashlib.sha256(("\n".join(sorted("/".join(k) for k in keys)) + "\n").encode()).hexdigest()
@@ -36,7 +36,7 @@ def manifest_rows(manifest):
             len(keys) != len(set(keys)) or sha(manifest) != registration["sha256"]["test_four"] or
             any(r["text"] != prompts[k[0]] for r, k in zip(rows, keys))):
         raise ValueError("Manifest or category prompts differ from the registered four-garment test set")
-    return keys, prompts
+    return dict(zip(keys, rows)), prompts
 
 
 def formal_records(run, label, manifest, keys):
@@ -53,35 +53,82 @@ def formal_records(run, label, manifest, keys):
         digests = {(r["category"], r["product_id"]): r["generated_sha256"] for r in csv.DictReader(stream)}
     if set(digests) != set(keys):
         raise ValueError(f"Formal score set differs for {label}")
-    return digests
+    return {k: (run / "images" / k[0] / (k[1] + ".png"), digests[k]) for k in keys}
+
+
+def cnipa_epoch5_records(run, manifest, registered, prompts):
+    evaluation = run / "evaluation"
+    summary_path = evaluation / "scores/summary.json"
+    summary = read_json(summary_path)
+    result = read_json(run / "epoch5_results.json")
+    checkpoint = result["checkpoint"]
+    render_file = evaluation / "render_protocol.json"
+    render = read_json(render_file)
+    render_hash = sha(render_file)
+    pairs = evaluation / "pairs.csv"
+    official = read_json(manifest.parent / "registration_four.json")["source_four"]
+    label = "ControlNet + IP-Adapter (joint training)"
+    if (summary["model"] != label or checkpoint["epochs"] != 5 or checkpoint["step"] != 28365 or
+            checkpoint != read_json(run / "epoch5_checkpoint.json") or
+            summary["fid_scope"] != "full_official_test" or summary["n_paired"] != len(registered) or
+            summary["counts_by_category"] != COUNTS or summary["official_manifest_sha256"] != official or
+            summary["scorer_sha256"] != SCORER or summary["mask_module_sha256"] != MASKS or
+            summary["weights_sha256"] != OFFLINE_WEIGHTS or summary["input_csv_sha256"] != sha(pairs) or
+            summary["render_protocol_sha256"] != render_hash or render["official_sha256"] != official or
+            render["prompts"] != prompts or result["summary_sha256"] != sha(summary_path) or
+            result["per_image_sha256"] != sha(evaluation / "scores/per_image.csv")):
+        raise ValueError("Original epoch-5 results or evaluation protocol do not match the formal BF test")
+    images = {}
+    with pairs.open(newline="", encoding="utf-8-sig") as stream:
+        for row in csv.DictReader(stream):
+            category, product = k = row["category"], row["product_id"]
+            source = registered[k]
+            image = evaluation / "generated" / category / product / "image.png"
+            receipt = read_json(image.with_suffix(".json"))
+            if (k in images or Path(row["gen_path"]) != image or
+                    any(row[f"{column}_path"] != source[field] for column, field in
+                        (("photo", "target"), ("sketch", "sketch"), ("swatch", "swatch"))) or
+                    (receipt["category"], str(receipt["id"])) != k or receipt["seed"] != source["seed"] or
+                    receipt["prompt"] != prompts[category] or receipt["registration_sha256"] != render_hash):
+                raise ValueError(f"Original epoch-5 render pairing, seed or receipt differs: {image}")
+            images[k] = (image, receipt["png_sha256"])
+    if images.keys() != registered.keys():
+        raise ValueError("Original epoch-5 images do not cover the registered four-garment ID set")
+    return label, summary_path, images
 
 
 class ScoredImages(torch.utils.data.Dataset):
-    def __init__(self, root, keys, digests, prompts, preprocess):
-        self.root, self.keys, self.digests, self.preprocess = root, keys, digests, preprocess
-        self.prompt_indices = {category: i for i, category in enumerate(prompts)}
+    def __init__(self, images, keys, prompts, preprocess):
+        indices = {category: i for i, category in enumerate(prompts)}
+        self.samples = [(*images[key], indices[key[0]]) for key in keys]
+        self.preprocess = preprocess
 
     def __len__(self):
-        return len(self.keys)
+        return len(self.samples)
 
     def __getitem__(self, index):
-        category, product = key = self.keys[index]
-        path = self.root / category / (product + ".png")
+        path, digest, prompt_index = self.samples[index]
         contents = path.read_bytes()
-        if hashlib.sha256(contents).hexdigest() != self.digests[key]:
+        if hashlib.sha256(contents).hexdigest() != digest:
             raise ValueError(f"PNG differs from the original formal score input: {path}")
         with Image.open(io.BytesIO(contents)) as image:
-            return self.preprocess(image), self.prompt_indices[category]
+            return self.preprocess(image), prompt_index
 
 
 @torch.inference_mode()
-def score_model(args, key, model, preprocess, keys, prompts, text, revision):
-    folder, label, _, _ = MODELS[key]
-    run = args.home / folder / RUN
+def score_model(args, key, model, preprocess, registered, prompts, text, revision):
+    keys = list(registered)
+    if key == "cnipa_epoch5":
+        run = args.cnipa_epoch5_run.resolve(strict=True)
+        label, formal_summary, images = cnipa_epoch5_records(run, args.manifest, registered, prompts)
+    else:
+        folder, label, _, _ = MODELS[key]
+        run = args.home / folder / RUN
+        formal_summary = run / "scores/summary.json"
+        images = formal_records(run, label, args.manifest, keys)
     output = run / "clipscore-20261201"
-    digests = formal_records(run, label, args.manifest, keys)
     loader = torch.utils.data.DataLoader(
-        ScoredImages(run / "images", keys, digests, prompts, preprocess),
+        ScoredImages(images, keys, prompts, preprocess),
         batch_size=args.batch_size, num_workers=args.workers, shuffle=False,
         multiprocessing_context="spawn" if args.workers else None, pin_memory=True,
     )
@@ -102,7 +149,7 @@ def score_model(args, key, model, preprocess, keys, prompts, text, revision):
         with path.open("w", newline="", encoding="utf-8") as stream:
             writer = csv.writer(stream)
             writer.writerow(["category", "product_id", "generated_sha256", "cs_x100"])
-            writer.writerows((*k, digests[k], v) for k, v in zip(keys, values))
+            writer.writerows((*k, images[k][1], v) for k, v in zip(keys, values))
 
     atomic(per_image_path, write_csv)
     summary = dict(
@@ -115,7 +162,7 @@ def score_model(args, key, model, preprocess, keys, prompts, text, revision):
         gpu=torch.cuda.get_device_name(0), node=socket.gethostname(), job_id=os.environ.get("SLURM_JOB_ID"),
         batch_size=args.batch_size, revision=revision,
         manifest_sha256=sha(args.manifest), population_sha256=PRODUCTS,
-        formal_summary_sha256=sha(run / "scores/summary.json"), per_image_sha256=sha(per_image_path),
+        formal_summary_sha256=sha(formal_summary), per_image_sha256=sha(per_image_path),
     )
     dest = output / "cs_summary.json"
     json_out(dest, summary)
@@ -127,7 +174,9 @@ def main():
     parser.add_argument("--home", type=Path, default=Path.home())
     parser.add_argument("--manifest", type=Path, default=Path.home() / "BF-ControlNet-Sketch/manifests/test_four.jsonl")
     parser.add_argument("--weights", type=Path, default=Path.home() / ".cache/clip/ViT-B-32.pt")
-    parser.add_argument("--models", choices=MODELS, nargs="+", default=list(MODELS))
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--models", choices=MODELS, nargs="+")
+    scope.add_argument("--cnipa-epoch5-run", type=Path, help="Original ControlNet + IP-Adapter job output")
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
@@ -138,15 +187,16 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cudnn.benchmark = False
-    keys, prompts = manifest_rows(args.manifest)
+    registered, prompts = manifest_rows(args.manifest)
     revision = subprocess.check_output(
         ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"], text=True).strip()
     model, preprocess = clip.load(str(args.weights), device="cuda", jit=False)
     model = model.float().eval()
     with torch.inference_mode():
         text = F.normalize(model.encode_text(clip.tokenize(list(prompts.values())).to("cuda")).float(), dim=-1)
-    for key in args.models:
-        score_model(args, key, model, preprocess, keys, prompts, text, revision)
+    models = ["cnipa_epoch5"] if args.cnipa_epoch5_run else args.models or list(MODELS)
+    for key in models:
+        score_model(args, key, model, preprocess, registered, prompts, text, revision)
 
 
 if __name__ == "__main__":
