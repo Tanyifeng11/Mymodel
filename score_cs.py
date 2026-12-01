@@ -133,8 +133,8 @@ def score_model(args, key, model, preprocess, registered, prompts, text, revisio
         multiprocessing_context="spawn" if args.workers else None, pin_memory=True,
     )
     values = []
-    for batch_index, (images, categories) in enumerate(loader):
-        embeddings = F.normalize(model.encode_image(images.to("cuda", non_blocking=True)).float(), dim=-1)
+    for batch_index, (image_batch, categories) in enumerate(loader):
+        embeddings = F.normalize(model.encode_image(image_batch.to("cuda", non_blocking=True)).float(), dim=-1)
         per_image = 100 * (embeddings * text[categories.to("cuda")]).sum(dim=-1)
         values.extend(per_image.cpu().tolist())
         if batch_index % 50 == 0 or len(values) == len(keys):
