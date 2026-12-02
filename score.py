@@ -169,8 +169,9 @@ def bind_worker(args):
     rank = int(os.getenv("RANK", "0"))
     local = int(os.getenv("LOCAL_RANK", "0"))
     args.world = world = int(os.getenv("WORLD_SIZE", "1"))
-    if args.device == "cpu" and args.smoke and world == 1:
-        return 0, {"rank":0, "device":"cpu", "name":"CPU", "node":socket.gethostname()}
+    if args.device == "cpu" and world == 1:
+        return 0, {"rank":0, "device":"cpu", "name":"CPU", "node":socket.gethostname(),
+                   "job_id":os.getenv("SLURM_JOB_ID")}
     if not (args.device == "cuda" and torch.cuda.is_available() and world in (1, 4) and
             int(os.getenv("LOCAL_WORLD_SIZE", "1")) == world and rank == local and
             0 <= rank < world and torch.cuda.device_count() == world):
@@ -416,8 +417,7 @@ def main():
     parser.add_argument("--scorer-dir", type=Path,
               default=Path.home() / "BF-Fashion-/eval_output/existing_metrics_20261127_y8OWMr")
     parser.add_argument("--torch-home", type=Path, default=Path.home() / "MAGDiff/models/torch")
-    parser.add_argument("--device", choices=("cuda","cpu"), default="cuda",
-                        help="CUDA for formal scoring; CPU is available for diagnostic smoke only")
+    parser.add_argument("--device", choices=("cuda","cpu"), default="cuda")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--kernel-block-size", type=int, default=256)

@@ -118,7 +118,12 @@ class ScoredImages(torch.utils.data.Dataset):
 @torch.inference_mode()
 def score_model(args, key, model, preprocess, registered, prompts, text, revision):
     keys = list(registered)
-    if key == "cnipa_epoch5":
+    if args.scored_run is not None:
+        run = args.scored_run.resolve(strict=True)
+        formal_summary = run / "scores/summary.json"
+        label = read_json(formal_summary)["model"]
+        images = formal_records(run, label, args.manifest, keys)
+    elif key == "cnipa_epoch5":
         run = args.cnipa_epoch5_run.resolve(strict=True)
         label, formal_summary, images = cnipa_epoch5_records(run, args.manifest, registered, prompts)
     else:
@@ -126,16 +131,16 @@ def score_model(args, key, model, preprocess, registered, prompts, text, revisio
         run = args.home / folder / RUN
         formal_summary = run / "scores/summary.json"
         images = formal_records(run, label, args.manifest, keys)
-    output = run / "clipscore-20261201"
+    output = run / ("clipscore" if args.scored_run is not None else "clipscore-20261201")
     loader = torch.utils.data.DataLoader(
         ScoredImages(images, keys, prompts, preprocess),
         batch_size=args.batch_size, num_workers=args.workers, shuffle=False,
-        multiprocessing_context="spawn" if args.workers else None, pin_memory=True,
+        multiprocessing_context="spawn" if args.workers else None, pin_memory=args.device == "cuda",
     )
     values = []
     for batch_index, (image_batch, categories) in enumerate(loader):
-        embeddings = F.normalize(model.encode_image(image_batch.to("cuda", non_blocking=True)).float(), dim=-1)
-        per_image = 100 * (embeddings * text[categories.to("cuda")]).sum(dim=-1)
+        embeddings = F.normalize(model.encode_image(image_batch.to(args.device, non_blocking=True)).float(), dim=-1)
+        per_image = 100 * (embeddings * text[categories.to(args.device)]).sum(dim=-1)
         values.extend(per_image.cpu().tolist())
         if batch_index % 50 == 0 or len(values) == len(keys):
             print(f"{key}: CS {len(values)}/{len(keys)}", flush=True)
@@ -159,7 +164,8 @@ def score_model(args, key, model, preprocess, registered, prompts, text, revisio
         reference_text=prompts, implementation=CLIP_MODEL, weights_sha256=WEIGHTS_SHA,
         preprocessing="OpenAI CLIP ViT-B/32 standard 224px bicubic resize, center crop and RGB normalization",
         precision="FP32; TF32 disabled", torch_version=str(torch.__version__),
-        gpu=torch.cuda.get_device_name(0), node=socket.gethostname(), job_id=os.environ.get("SLURM_JOB_ID"),
+        device=args.device, gpu=torch.cuda.get_device_name(0) if args.device == "cuda" else None,
+        node=socket.gethostname(), job_id=os.environ.get("SLURM_JOB_ID"),
         batch_size=args.batch_size, revision=revision,
         manifest_sha256=sha(args.manifest), population_sha256=PRODUCTS,
         formal_summary_sha256=sha(formal_summary), per_image_sha256=sha(per_image_path),
@@ -177,11 +183,13 @@ def main():
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--models", choices=MODELS, nargs="+")
     scope.add_argument("--cnipa-epoch5-run", type=Path, help="Original ControlNet + IP-Adapter job output")
+    scope.add_argument("--scored-run", type=Path, help="Run with bound images and a completed score.py summary")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
-    if torch.cuda.device_count() != 1 or args.batch_size < 1 or args.workers < 0:
-        parser.error("Use one allocated CUDA GPU, a positive batch size, and nonnegative workers")
+    if (args.device == "cuda" and torch.cuda.device_count() != 1) or args.batch_size < 1 or args.workers < 0:
+        parser.error("Use one allocated CUDA GPU or CPU, a positive batch size, and nonnegative workers")
     if sha(args.weights) != WEIGHTS_SHA:
         raise ValueError("OpenAI CLIP ViT-B/32 checkpoint SHA-256 does not match")
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -190,11 +198,14 @@ def main():
     registered, prompts = manifest_rows(args.manifest)
     revision = subprocess.check_output(
         ["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"], text=True).strip()
-    model, preprocess = clip.load(str(args.weights), device="cuda", jit=False)
+    model, preprocess = clip.load(str(args.weights), device=args.device, jit=False)
     model = model.float().eval()
     with torch.inference_mode():
-        text = F.normalize(model.encode_text(clip.tokenize(list(prompts.values())).to("cuda")).float(), dim=-1)
-    models = ["cnipa_epoch5"] if args.cnipa_epoch5_run else args.models or list(MODELS)
+        text = F.normalize(model.encode_text(clip.tokenize(list(prompts.values())).to(args.device)).float(), dim=-1)
+    if args.scored_run is not None:
+        models = ["scored_archive"]
+    else:
+        models = ["cnipa_epoch5"] if args.cnipa_epoch5_run else args.models or list(MODELS)
     for key in models:
         score_model(args, key, model, preprocess, registered, prompts, text, revision)
 
