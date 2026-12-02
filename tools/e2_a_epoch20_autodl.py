@@ -66,6 +66,8 @@ def prepare(args, tail, init, masks):
         p['reference_hashes']['original'] = tail.sha(reference)
         p['mask_sha256'] = tail.sha(mask_path)
     print('BF_DERIVED_BYTE_MATCHES', dict(matches), flush=True)
+    for split, count in Counter(p['split'] for p in pairs).items():
+        assert matches[split, 'mask.png'] == matches[split, 'original_ref.png'] == count, split
     assert tail.sha(inputs / 'baseline64.zip') == REVIEW_SHA
     with zipfile.ZipFile(inputs / 'baseline64.zip') as archive:
         import json
@@ -253,7 +255,7 @@ def score(args, tail, init, fusion, pairs):
         pictures, targets = [], []
         for pair, row in zip(pairs[start:start+4], rows[start:start+4]):
             dest = args.run / 'A_E20' / (pair['case_id'] + '.png')
-            target_path = args.data / pair['gt']
+            target_path = args.out / 'cases' / pair['case_id'] / 'gt_libjpeg9.png'
             image = tail.rgb(dest)
             target = tail.rgb(target_path).resize(tail.SIZE, Image.Resampling.BILINEAR)
             mask = tail.case_mask(args, pair)
