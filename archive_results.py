@@ -37,6 +37,23 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def read_image_index(path, registered):
+    """Read archive image paths and optional SHA-256 receipts keyed by official garment ID."""
+    images = {}
+    with path.open(newline="", encoding="utf-8-sig") as stream:
+        for row in csv.DictReader(stream):
+            key = row["category"], row["product_id"]
+            image = Path(row["gen_path"])
+            digest = row.get("generated_sha256") or row.get("gen_sha256") or None
+            if (key not in registered or key in images or not image.is_absolute() or
+                    (digest and (len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)))):
+                raise ValueError(f"Unexpected archive image index row: {path} {key}")
+            images[key] = image, digest
+    if not images:
+        raise ValueError(f"Empty image index: {path}")
+    return images
+
+
 def write_json(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False,
                                allow_nan=False) + "\n", encoding="utf-8")

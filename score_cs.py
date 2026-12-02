@@ -17,7 +17,7 @@ from PIL import Image
 import torch
 import torch.nn.functional as F
 
-from archive_results import COUNTS, MODELS, PRODUCTS, read_json, sha
+from archive_results import COUNTS, MODELS, PRODUCTS, read_image_index, read_json, sha
 from score import MASKS, OFFLINE_WEIGHTS, SCORER, atomic, json_out
 
 
@@ -118,7 +118,15 @@ class ScoredImages(torch.utils.data.Dataset):
 @torch.inference_mode()
 def score_model(args, key, model, preprocess, registered, prompts, text, revision):
     keys = list(registered)
-    if args.scored_run is not None:
+    if args.image_index is not None:
+        label, index_path, output_path = args.image_index
+        index_path, output = Path(index_path), Path(output_path)
+        images = read_image_index(index_path, registered)
+        if any(digest is None for _, digest in images.values()):
+            raise ValueError("Indexed CS requires a SHA-256 receipt for every image")
+        keys = [k for k in keys if k in images]
+        source_binding = {"image_index_sha256": sha(index_path), "image_index": str(index_path)}
+    elif args.scored_run is not None:
         run = args.scored_run.resolve(strict=True)
         formal_summary = run / "scores/summary.json"
         label = read_json(formal_summary)["model"]
@@ -131,7 +139,12 @@ def score_model(args, key, model, preprocess, registered, prompts, text, revisio
         run = args.home / folder / RUN
         formal_summary = run / "scores/summary.json"
         images = formal_records(run, label, args.manifest, keys)
-    output = run / ("clipscore" if args.scored_run is not None else "clipscore-20261201")
+    if args.image_index is None:
+        output = run / ("clipscore" if args.scored_run is not None else "clipscore-20261201")
+        source_binding = {"formal_summary_sha256": sha(formal_summary)}
+    counts = dict(Counter(k[0] for k in keys))
+    population = hashlib.sha256(("\n".join(sorted("/".join(k) for k in keys)) + "\n").encode()).hexdigest()
+    evaluation = "official_four_garment_categories" if population == PRODUCTS else "available_registered_pairs"
     loader = torch.utils.data.DataLoader(
         ScoredImages(images, keys, prompts, preprocess),
         batch_size=args.batch_size, num_workers=args.workers, shuffle=False,
@@ -158,8 +171,8 @@ def score_model(args, key, model, preprocess, registered, prompts, text, revisio
 
     atomic(per_image_path, write_csv)
     summary = dict(
-        model=label, evaluation="official_four_garment_categories", n=len(values),
-        counts_by_category=COUNTS, cs_x100=math.fsum(values)/len(values),
+        model=label, evaluation=evaluation, n=len(values),
+        counts_by_category=counts, cs_x100=math.fsum(values)/len(values),
         metric="Mean of 100 × image/text cosine, without clipping or learned logit scaling",
         reference_text=prompts, implementation=CLIP_MODEL, weights_sha256=WEIGHTS_SHA,
         preprocessing="OpenAI CLIP ViT-B/32 standard 224px bicubic resize, center crop and RGB normalization",
@@ -167,8 +180,8 @@ def score_model(args, key, model, preprocess, registered, prompts, text, revisio
         device=args.device, gpu=torch.cuda.get_device_name(0) if args.device == "cuda" else None,
         node=socket.gethostname(), job_id=os.environ.get("SLURM_JOB_ID"),
         batch_size=args.batch_size, revision=revision,
-        manifest_sha256=sha(args.manifest), population_sha256=PRODUCTS,
-        formal_summary_sha256=sha(formal_summary), per_image_sha256=sha(per_image_path),
+        manifest_sha256=sha(args.manifest), population_sha256=population,
+        per_image_sha256=sha(per_image_path), **source_binding,
     )
     dest = output / "cs_summary.json"
     json_out(dest, summary)
@@ -184,6 +197,8 @@ def main():
     scope.add_argument("--models", choices=MODELS, nargs="+")
     scope.add_argument("--cnipa-epoch5-run", type=Path, help="Original ControlNet + IP-Adapter job output")
     scope.add_argument("--scored-run", type=Path, help="Run with bound images and a completed score.py summary")
+    scope.add_argument("--image-index", nargs=3, metavar=("MODEL", "CSV", "OUTPUT"),
+                       help="Score hashed archive images within the registered four-category IDs")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--workers", type=int, default=4)
@@ -202,7 +217,9 @@ def main():
     model = model.float().eval()
     with torch.inference_mode():
         text = F.normalize(model.encode_text(clip.tokenize(list(prompts.values())).to(args.device)).float(), dim=-1)
-    if args.scored_run is not None:
+    if args.image_index is not None:
+        models = ["indexed_archive"]
+    elif args.scored_run is not None:
         models = ["scored_archive"]
     else:
         models = ["cnipa_epoch5"] if args.cnipa_epoch5_run else args.models or list(MODELS)
