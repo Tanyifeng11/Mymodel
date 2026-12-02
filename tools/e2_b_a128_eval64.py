@@ -75,8 +75,8 @@ def run(prior):
 
     group = result['groups']['all']
     acceptance_group = dict(
-        arms=group['arms'] | {'blend': four['arms']['blend']},
-        texture=group['texture'] | {'on': four['texture']['on']},
+        arms={**group['arms'], 'blend': four['arms']['blend']},
+        texture={**group['texture'], 'on': four['texture']['on']},
     )
     result[CANDIDATE + '_scored_cases'] = result.pop(CANDIDATE + '_edited_cases')
     result.update(
