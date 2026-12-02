@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image
 import torch
 
-from tools import e2_a_epoch20_autodl as original
+import e2_a_epoch20_autodl as original
 
 
 START_SHA = 'ed764eeb5022934cd139b493dcb42acc839744059732f55df83ca6f2cecb1961'
