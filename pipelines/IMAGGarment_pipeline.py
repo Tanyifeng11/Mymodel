@@ -658,6 +658,8 @@ class IMAGGarment(StableDiffusionPipeline):
         prompt_embeds: Optional[torch.FloatTensor] = None,
         negative_prompt_embeds: Optional[torch.FloatTensor] = None,
         cross_attention_kwargs: Optional[Dict[str, Any]] = None,
+        vae_edge=None,
+        final_vae_latent_callback=None,
         **kwargs,
     ):
         self.set_scale(sketch_scale)
@@ -873,7 +875,14 @@ class IMAGGarment(StableDiffusionPipeline):
         if self.spatial_injection is not None:
             self.spatial_injection.clear_features()
             self.spatial_injection.disable()
-        image = self.vae.decode(latents, return_dict=False)[0]
+        if final_vae_latent_callback is not None:
+            final_vae_latent_callback(latents.detach().clone())
+        if vae_edge is None:
+            image = self.vae.decode(latents, return_dict=False)[0]
+        else:
+            from models.e20_vae_edge import decode_with_edge
+
+            image = decode_with_edge(self.vae, latents, **vae_edge)
         image = (image / 2 + 0.5).clamp(0, 1)
         # 可选的解码后输出约束；默认路径保持历史采样逐位一致。
         if kwargs.get("decoded_output_transform") is not None:
