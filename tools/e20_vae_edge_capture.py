@@ -4,6 +4,7 @@ import argparse
 import importlib.util
 import inspect
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -20,8 +21,6 @@ E20_CHECKPOINT = "output_eval/e1_bfm_continue20_20261121/epochs/epoch_20/trainin
 
 
 def load_generator(args):
-    from tools.m1_evaluation import prepare_inference
-
     checkpoint = args.project / E20_CHECKPOINT
     data.check_rgb_source(checkpoint, data.E20_SHA)
     vae = args.project / "models/stable-diffusion-v1-5/vae"
@@ -29,6 +28,7 @@ def load_generator(args):
     data.check_rgb_source(vae / "diffusion_pytorch_model.safetensors", data.VAE_WEIGHTS)
     if args.runtime_source is None:
         from tools.e2_fft_experiment import setup
+        from tools.m1_evaluation import prepare_inference
 
         core, _ = setup(SimpleNamespace(project=args.project, out=args.run, action="capture"))
         pipe, net = core.load_network(args.device)
@@ -39,6 +39,12 @@ def load_generator(args):
         del state
         prepare_inference(args, pipe, net)
     else:
+        import models
+        import tools
+
+        sys.path.insert(0, str(args.runtime_loader.parent))
+        for package in (models, tools):
+            package.__path__.insert(0, str(args.runtime_source / package.__name__))
         spec = importlib.util.spec_from_file_location("e20_autodl_runtime", args.runtime_loader)
         loader = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(loader)

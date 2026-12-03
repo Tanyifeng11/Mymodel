@@ -6,6 +6,7 @@ import numpy as np
 import torch
 from scipy.ndimage import binary_erosion, distance_transform_edt
 from torch import nn
+from torch.nn import functional as F
 
 
 EDGE_RADIUS = 5
@@ -60,7 +61,17 @@ class EdgeResidual(nn.Module):
         side = torch.cat((sketch, signed_distance), dim=1)
         inputs = torch.cat((features.float(), side.float()), dim=1)
         residual = self.output(self.features(inputs)) * gate
-        return features + residual.to(features.dtype)
+        return residual.to(features.dtype)
+
+
+def project_residual(conv_out, original, features, branch, sketch, signed_distance, gate, guided=True):
+    """Evaluate W(F + delta) + b as the original RGB plus the bias-free edge projection."""
+    delta = branch(features, sketch, signed_distance, gate, guided)
+    # Keep the original convolution result. Re-running it on F + 0 can choose a
+    # different backend/layout and change unrelated pixels by rounding alone.
+    delta_rgb = F.conv2d(delta, conv_out.weight, stride=conv_out.stride, padding=conv_out.padding,
+                         dilation=conv_out.dilation, groups=conv_out.groups)
+    return original + delta_rgb
 
 
 def _decode_at_output(vae, latent, transform):
@@ -68,11 +79,11 @@ def _decode_at_output(vae, latent, transform):
     scope = object()
     token = _DECODE_SCOPE.set(scope)
 
-    def apply(_layer, inputs):
+    def apply(layer, inputs, output):
         if _DECODE_SCOPE.get() is scope:
-            return (transform(inputs[0]),)
+            return transform(layer, inputs[0], output)
 
-    handle = vae.decoder.conv_out.register_forward_pre_hook(apply)
+    handle = vae.decoder.conv_out.register_forward_hook(apply)
     try:
         return vae.decode(latent, return_dict=False)[0]
     finally:
@@ -83,7 +94,8 @@ def _decode_at_output(vae, latent, transform):
 def decode_with_edge(vae, latent, branch, sketch, signed_distance, gate, *, guided=True):
     """Decode a native (VAE-scale) latent in one pass with a trained edge branch."""
     return _decode_at_output(
-        vae, latent, lambda feature: branch(feature, sketch, signed_distance, gate, guided),
+        vae, latent, lambda layer, feature, image: project_residual(
+            layer, image, feature, branch, sketch, signed_distance, gate, guided),
     )
 
 
@@ -92,9 +104,9 @@ def frozen_decode_features(vae, latent):
     """Get the original image and its last feature map without building a VAE graph."""
     features = []
 
-    def capture(feature):
+    def capture(_layer, feature, image):
         features.append(feature)
-        return feature
+        return image
 
     image = _decode_at_output(vae, latent, capture)
     if len(features) != 1:
@@ -115,8 +127,8 @@ def masked_mean(value, mask):
 def luminance_gradients(image):
     coefficients = image.new_tensor((0.2126, 0.7152, 0.0722))[None, :, None, None]
     light = (image * coefficients).sum(dim=1, keepdim=True)
-    dx = torch.nn.functional.pad(light[..., 1:] - light[..., :-1], (0, 1))
-    dy = torch.nn.functional.pad(light[..., 1:, :] - light[..., :-1, :], (0, 0, 0, 1))
+    dx = F.pad(light[..., 1:] - light[..., :-1], (0, 1))
+    dy = F.pad(light[..., 1:, :] - light[..., :-1, :], (0, 0, 0, 1))
     return torch.cat((dx, dy), dim=1)
 
 

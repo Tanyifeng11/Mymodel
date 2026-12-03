@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 from models.e20_vae_edge import (EdgeResidual, decode_with_edge, edge_geometry, edge_losses,
-                                 frozen_decode_features, masked_mean, to_rgb)
+                                 frozen_decode_features, masked_mean, project_residual, to_rgb)
 from tools import e20_vae_edge_data as data
 from tools.e2_fft_experiment import read, sha, write
 
@@ -30,8 +30,9 @@ def batch_item(args, pair, device):
 def predict(vae, branch, latent, conditions, guided):
     anchor = vae.decoder.conv_out.weight
     standard, features = frozen_decode_features(vae, latent.to(anchor))
-    features = branch(features, conditions["sketch"], conditions["signed_distance"], conditions["gate"], guided)
-    return to_rgb(vae.decoder.conv_out(features)), to_rgb(standard)
+    raw = project_residual(vae.decoder.conv_out, standard, features, branch, conditions["sketch"],
+                           conditions["signed_distance"], conditions["gate"], guided)
+    return to_rgb(raw), to_rgb(standard)
 
 
 def qualify(args, vae, pair=None, manifest_hash=None, latent_source="real"):
@@ -59,8 +60,12 @@ def qualify(args, vae, pair=None, manifest_hash=None, latent_source="real"):
     with torch.no_grad():
         baseline = vae.decode(tiny_latent, return_dict=False)[0]
         hooked = decode_with_edge(vae, tiny_latent, branch, tiny_sketch, tiny_distance, tiny_gate)
-        if not torch.equal(baseline, hooked):
-            raise RuntimeError("Initial output differs from the standard VAE at the inference entry point.")
+        plain_replay = vae.decode(tiny_latent, return_dict=False)[0]
+        inference_peak = float((baseline - hooked).abs().max())
+        plain_peak = float((baseline - plain_replay).abs().max())
+        if not torch.equal((to_rgb(baseline) * 255).round(), (to_rgb(hooked) * 255).round()):
+            raise RuntimeError("Initial RGB8 output differs from the standard VAE; "
+                               f"with branch max={inference_peak}, plain replay max={plain_peak}.")
 
     if pair is None:
         latent = tiny_latent
@@ -76,8 +81,8 @@ def qualify(args, vae, pair=None, manifest_hash=None, latent_source="real"):
     std = to_rgb(raw)
     norms = {}
     for name, guided in (("data", False), ("guided", True)):
-        features = branch(frozen, conditions["sketch"], conditions["signed_distance"], conditions["gate"], guided)
-        pred = vae.decoder.conv_out(features)
+        pred = project_residual(vae.decoder.conv_out, raw, frozen, branch, conditions["sketch"],
+                                conditions["signed_distance"], conditions["gate"], guided)
         if not torch.equal(raw, pred):
             raise RuntimeError(f"Zero-init output differs for {name}.")
         for generated in (False, True):
@@ -91,8 +96,8 @@ def qualify(args, vae, pair=None, manifest_hash=None, latent_source="real"):
 
     with torch.no_grad():
         branch.output.bias.fill_(0.10)
-        change = branch(frozen, conditions["sketch"], conditions["signed_distance"], conditions["gate"])
-        corrected = vae.decoder.conv_out(change)
+        corrected = project_residual(vae.decoder.conv_out, raw, frozen, branch, conditions["sketch"],
+                                     conditions["signed_distance"], conditions["gate"])
         changed = (raw != corrected).any(dim=1, keepdim=True)
         if not changed.any() or (changed & ~conditions["support"]).any():
             raise RuntimeError("The nonzero probe did not obey the RGB change support.")
@@ -100,6 +105,7 @@ def qualify(args, vae, pair=None, manifest_hash=None, latent_source="real"):
                   case=pair["case_id"] if pair else "synthetic", shape=list(raw.shape),
                   optimizer_updates=0, unet_forwards=0, zero_init_rgb_exact=True,
                   outside_support_exact=True, convolutional_rf=[7, 9],
+                  inference_raw_max_delta=inference_peak, plain_replay_raw_max_delta=plain_peak,
                   latent_source=latent_source if pair else "synthetic", manifest_sha256=manifest_hash,
                   nonzero_changed_pixels=int(changed.sum()), gradient_norms=norms)
     name = "qualification_gpu.json" if anchor.device.type == "cuda" else "qualification.json"

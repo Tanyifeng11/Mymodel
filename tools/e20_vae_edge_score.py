@@ -11,7 +11,7 @@ from skimage.metrics import structural_similarity
 import torch
 
 from eval.eval_utils import derive_region_masks, estimate_foreground_mask
-from models.e20_vae_edge import EdgeResidual, edge_geometry, frozen_decode_features, to_rgb
+from models.e20_vae_edge import EdgeResidual, edge_geometry, frozen_decode_features, project_residual, to_rgb
 from tools import e20_vae_edge_data as data
 from tools.e2_a_evaluation import boundary_f1
 from tools.e2_fft_experiment import read, sha, write
@@ -210,8 +210,8 @@ def decoded_images(args, vae, pair, branches, manifest_hash):
     raw, features = frozen_decode_features(vae, z)
     frames = {"standard": raw}
     for arm, branch in branches.items():
-        adjusted = branch(features, cond["sketch"], cond["signed_distance"], cond["gate"], arm != "data")
-        frames[arm] = vae.decoder.conv_out(adjusted)
+        frames[arm] = project_residual(vae.decoder.conv_out, raw, features, branch, cond["sketch"],
+                                       cond["signed_distance"], cond["gate"], arm != "data")
     pixels = {arm: (to_rgb(frame)[0].permute(1, 2, 0).cpu().numpy() * 255).round().astype(np.uint8)
               for arm, frame in frames.items()}
     return pixels, sha(path)
