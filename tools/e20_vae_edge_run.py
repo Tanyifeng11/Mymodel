@@ -58,14 +58,26 @@ def qualify(args, vae, pair=None, manifest_hash=None, latent_source="real"):
     if sum(p.numel() for p in branch.parameters()) != TRAINABLE:
         raise RuntimeError("The edge branch parameter count changed.")
     with torch.no_grad():
-        baseline = vae.decode(tiny_latent, return_dict=False)[0]
-        hooked = decode_with_edge(vae, tiny_latent, branch, tiny_sketch, tiny_distance, tiny_gate)
         plain_replay = vae.decode(tiny_latent, return_dict=False)[0]
+        original = []
+
+        def observe_standard(_layer, _inputs, rgb):
+            original.append(rgb)
+
+        # The standard decoder itself can vary across CPU forwards. Observe the
+        # original RGB before the branch's hook in the very same decode call.
+        handle = vae.decoder.conv_out.register_forward_hook(observe_standard)
+        try:
+            hooked = decode_with_edge(vae, tiny_latent, branch, tiny_sketch, tiny_distance, tiny_gate)
+        finally:
+            handle.remove()
+        if len(original) != 1 or not torch.equal(original[0], hooked):
+            raise RuntimeError("Zero initialization changed the original RGB in the same VAE decode.")
+        baseline = original[0]
         inference_peak = float((baseline - hooked).abs().max())
         plain_peak = float((baseline - plain_replay).abs().max())
-        if not torch.equal((to_rgb(baseline) * 255).round(), (to_rgb(hooked) * 255).round()):
-            raise RuntimeError("Initial RGB8 output differs from the standard VAE; "
-                               f"with branch max={inference_peak}, plain replay max={plain_peak}.")
+        replay_rgb8 = (to_rgb(baseline) * 255).round() != (to_rgb(plain_replay) * 255).round()
+        plain_changed = int(replay_rgb8.any(dim=1).sum())
 
     if pair is None:
         latent = tiny_latent
@@ -106,6 +118,7 @@ def qualify(args, vae, pair=None, manifest_hash=None, latent_source="real"):
                   optimizer_updates=0, unet_forwards=0, zero_init_rgb_exact=True,
                   outside_support_exact=True, convolutional_rf=[7, 9],
                   inference_raw_max_delta=inference_peak, plain_replay_raw_max_delta=plain_peak,
+                  plain_replay_rgb8_changed_pixels=plain_changed, zero_reference="same decode convolution",
                   latent_source=latent_source if pair else "synthetic", manifest_sha256=manifest_hash,
                   nonzero_changed_pixels=int(changed.sum()), gradient_norms=norms)
     name = "qualification_gpu.json" if anchor.device.type == "cuda" else "qualification.json"
