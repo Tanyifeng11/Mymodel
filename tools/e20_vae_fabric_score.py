@@ -84,8 +84,10 @@ def transition_probe(pixel, base, safe):
     return (float(np.quantile(jumps, 0.95)) if jumps else None, list(max(peaks)[1:]) if peaks else None)
 
 
-def metrics(images, truth, mask, safe, reference, lpips, device):
+def metrics(images, truth, mask, safe, reference, lpips, device, *, standard=None):
     gt = np.asarray(truth)
+    if standard is None:
+        standard = images['standard']
     photo = estimate_foreground_mask(truth, data.SIZE)
     photo_skin = photo & ~binary_erosion(photo, structure=np.ones((3, 3), bool))
     photo_boundary = distance_transform_edt(~photo_skin) <= 3
@@ -104,16 +106,16 @@ def metrics(images, truth, mask, safe, reference, lpips, device):
         colored = (np.asarray(as_image.convert('HSV'))[..., 1] > 0.16 * 255) | (
             np.linalg.norm(difference, axis=2) > 0.08 * np.sqrt(3))
         abs_band = np.abs(band(pixel) - target_band)
-        tcf = float(np.linalg.norm(rgb2lab(pixel.astype(np.float32) / 255)[mask].mean(0) - lab_ref))
-        changed = (pixel != images['standard']).any(axis=2)
-        seam, location = transition_probe(pixel, images['standard'], safe)
+        tcf = float(np.linalg.norm(rgb2lab(pixel.astype(np.float32) / 255)[mask].mean(0) - lab_ref)) if mask.any() else None
+        changed = (pixel != standard).any(axis=2)
+        seam, location = transition_probe(pixel, standard, safe)
         scores[arm] = dict(
             lpips=float(lpips(data.rgb_tensor(as_image)[None].to(device) * 2 - 1, y).mean()),
             ssim=float(structural_similarity(pixel, gt, data_range=255, channel_axis=2)),
             psnr=None if np.array_equal(pixel, gt) else float(peak_signal_noise_ratio(gt, pixel, data_range=255)),
             contour_f1=boundary_f1(prediction_mask, mask, 3),
             contour_f1_photo=boundary_f1(prediction_mask, photo, 3) if photo.any() else None,
-            iou=float((prediction_mask & mask).sum() / (prediction_mask | mask).sum()),
+            iou=float((prediction_mask & mask).sum() / (prediction_mask | mask).sum()) if mask.any() else None,
             iou_photo=float((prediction_mask & photo).sum() / (prediction_mask | photo).sum()) if photo.any() else None,
             leak=average(colored[far]), tcf_lab=tcf,
             band_mae=average(abs_band[deep]) if deep.sum() >= 256 else None,
