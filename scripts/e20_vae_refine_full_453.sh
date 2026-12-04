@@ -21,10 +21,19 @@ test -s "$trained/isolated_latency/decoder_timing.json"
 
 export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4 CUDA_VISIBLE_DEVICES=0
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONUNBUFFERED=1
-export CUBLAS_WORKSPACE_CONFIG=:4096:8 TORCH_CUDNN_V8_API_DISABLED=1
 export PYTHONPATH="$PWD:$PWD/tools:$PWD/utils:$project/output_eval/e2_a_from_f68_epoch20_autodl/scoring_deps:$project/output_eval/sd_bfm_fresh_20261113/dependencies"
+unset CUBLAS_WORKSPACE_CONFIG TORCH_CUDNN_V8_API_DISABLED
+printf 'REFINED_FULL_RUNTIME default_cublas default_cudnn native_refinement_blocks\n'
 
-"$python" -m tools.e20_vae_refine_full --project "$project" --trained "$trained" --out "$out" \
+"$python" -c '
+import torch
+from models.e20_vae_refine import RefinementBlock
+from tools.e20_vae_refine_full import main
+
+# Keep native residual-block convolution under the faster frozen S0 runtime.
+RefinementBlock.forward = torch.backends.cudnn.flags(enabled=False)(RefinementBlock.forward)
+main()
+' --project "$project" --trained "$trained" --out "$out" \
     --cache "$family/v21_fabric_20261204" --assets "$assets" --data /root/autodl-tmp/datasets/BF \
     --inputs "$project/output_eval/e2_single_b_full_test_on_20261128/inputs" \
     --runtime-source "$project/output_eval/e1_cfg_validate_20261123/source" \
