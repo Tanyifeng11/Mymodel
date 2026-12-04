@@ -7,7 +7,6 @@ import re
 import cv2
 import numpy as np
 from PIL import Image
-from threadpoolctl import threadpool_limits
 import torch
 
 from tools import e20_vae_edge_data as data
@@ -129,8 +128,9 @@ def fid_intervals(features, categories, comparisons):
     exact = _fids(features['gt'], {arm: features[arm] for arm in arms})
     check = sample(np.arange(len(gt))[None])[0]
     assert np.allclose(check, [exact[a]['fid'] - exact[b]['fid'] for a, b in comparisons], atol=1e-9)
-    workers = min(8, os.cpu_count() or 1)
-    with threadpool_limits(limits=1, user_api='blas'), ThreadPoolExecutor(max_workers=workers) as pool:
+    blas_threads = int(os.environ.get('OPENBLAS_NUM_THREADS', '1'))
+    workers = max(1, min(8, (os.cpu_count() or 1) // max(1, blas_threads)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         result = np.concatenate(list(pool.map(sample, np.array_split(indices, workers))), axis=0)
     intervals = np.quantile(result, (0.025, 0.975), axis=0)
     assert result.shape == (BOOTSTRAPS, len(comparisons))
