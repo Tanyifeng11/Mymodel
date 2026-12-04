@@ -1,4 +1,4 @@
-"""Evaluate the selected E20 residual VAE on the registered BF-Fashion test set."""
+"""Evaluate the final E20 residual VAE checkpoint on the registered BF-Fashion test set."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import tarfile
 import time
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import cv2
@@ -19,6 +18,7 @@ import torch
 from eval.eval_utils import sketch_to_garment_mask
 from models.e20_vae_edge import to_rgb
 from models.e20_vae_fabric import safe_interior
+from models.e20_vae_refine import ResidualRefiner
 from tools import e20_vae_edge_data as data
 from tools.e20_vae_edge_capture import load_generator
 from tools.e20_vae_edge_score import DEEP_KERNEL, band, image_sha_rgb, load_lpips
@@ -26,7 +26,7 @@ from tools.e20_vae_fabric_run import load_example, swatch_tensor
 from tools.e20_vae_fabric_score import load_inception, metrics, pixels
 from tools.e20_vae_fabric_v21_score import extraction
 from tools.e20_vae_paper_split import OFFICIAL
-from tools.e20_vae_refine_run import decode_frame, selected_model
+from tools.e20_vae_refine_run import decode_frame
 from tools.e2_b_127791_full_metrics import _fids
 from tools.e2_fft_experiment import read, sha, write
 
@@ -35,6 +35,7 @@ INPUT_SHA = 'f855015e1e6d847eeb75b2a00315b43ce3c49462db699748695436cdc09c7150'
 TARGET_SHA = 'af66207caedb9152e84758ee362a1c80e951bc7fd8b19c93a7cefe7c9a0bba8d'
 EXCLUDED = {'3028226', '8003188'}
 BLOCK = 8
+CHECKPOINT_STEP = 4000
 
 
 def identity(row):
@@ -57,6 +58,29 @@ def official_cases(args):
         shards[row['shard']].append(row)
     assert all((args.inputs / 'shards' / f'shard_{index:05}.tar').is_file() for index in shards)
     return shards, targets
+
+
+def load_final_refiner(args, manifest_sha):
+    folder = args.trained / 'training/refined'
+    report = read(folder / 'result.json')
+    contract = report['contract']
+    assert (contract['variant'], contract['model_base'], contract['mask']) == ('refined', 'dtrs', 'safe')
+    assert contract['manifest_sha256'] == manifest_sha
+    assert report['updates'] == report['history'][-1]['step'] == CHECKPOINT_STEP
+    checkpoint = folder / f'step{CHECKPOINT_STEP:04}.pt'
+    state = torch.load(checkpoint, map_location='cpu', weights_only=True)
+    assert state['step'] == CHECKPOINT_STEP and state['contract'] == contract
+    weights = state['weights']
+    resume = folder / 'resume.pt'
+    if resume.is_file():
+        final_state = torch.load(resume, map_location='cpu', weights_only=True)
+        assert final_state['step'] == CHECKPOINT_STEP and final_state['contract'] == contract
+        assert final_state['history'] == report['history']
+        assert weights.keys() == final_state['weights'].keys()
+        assert all(torch.equal(value, final_state['weights'][key]) for key, value in weights.items())
+    model = ResidualRefiner(tuple(contract['scales']))
+    model.load_state_dict(weights, strict=True)
+    return model.to(args.device).eval().requires_grad_(False), sha(checkpoint)
 
 
 def archived_input(source, row, key):
@@ -124,11 +148,17 @@ def qualify(args, vae, model, manifest, digest):
     for category in data.CATEGORIES:
         pair = next(p for p in manifest['pairs'] if p['split'] == 'dev' and p['category'] == category)
         example = load_example(args, vae, pair, 'gen', digest)
-        decoded = image_sha_rgb(decode_frame(vae, model, example, 'refined', data.get_mask(args.cache, pair)))
-        assert decoded == expected[pair['case_id']]['refined'], (category, pair['case_id'], decoded)
-        qualified.append(pair['case_id'])
-    write(args.out / 'qualification.json', dict(paired_dev_rgb_exact=qualified, checkpoint_step=500))
-    print('REFINED_FULL_QUALIFIED', qualified, flush=True)
+        standard = pixels(example.standard)
+        standard_sha = image_sha_rgb(standard)
+        assert standard_sha == expected[pair['case_id']]['standard'], (category, pair['case_id'], standard_sha)
+        refined = decode_frame(vae, model, example, 'refined', data.get_mask(args.cache, pair))
+        qualified.append(dict(case_id=pair['case_id'], standard_rgb_sha256=standard_sha,
+                              refined_rgb_sha256=image_sha_rgb(refined),
+                              changed_pixels=int((refined != standard).any(axis=2).sum())))
+    assert any(row['changed_pixels'] for row in qualified)
+    write(args.out / 'qualification.json', dict(probes=qualified, standard_replay_exact=True,
+                                                outside_lock_exact=True, checkpoint_step=CHECKPOINT_STEP))
+    print('REFINED_FULL_QUALIFIED', [row['case_id'] for row in qualified], CHECKPOINT_STEP, flush=True)
 
 
 def score_block(args, core, pipe, net, model, source, rows, targets, lpips, inception):
@@ -207,12 +237,10 @@ def main():
     shards, targets = official_cases(args)
     manifest_path = args.cache / 'manifest.json'
     manifest, digest = read(manifest_path), sha(manifest_path)
-    record = read(args.trained / 'training/refined/result.json')
-    assert record['selected']['step'] == 500 and record['contract']['manifest_sha256'] == digest
-    model = selected_model(SimpleNamespace(out=args.trained, device=args.device), 'refined', record['contract'])
+    model, checkpoint_sha = load_final_refiner(args, digest)
     values = dict(pairs=len(targets), official_sha256=OFFICIAL, inputs_sha256=INPUT_SHA, targets_sha256=TARGET_SHA,
-                  generator_sha256=data.E20_SHA, vae_sha256=data.VAE_WEIGHTS, selected_step=500,
-                  refiner_sha256=record['checkpoint_sha256'], s0_steps=50, cfg=7., sketch_scale=.6, b_enabled=False,
+                  generator_sha256=data.E20_SHA, vae_sha256=data.VAE_WEIGHTS, checkpoint_step=CHECKPOINT_STEP,
+                  refiner_sha256=checkpoint_sha, s0_steps=50, cfg=7., sketch_scale=.6, b_enabled=False,
                   output='refined', generator_passes_per_case=1, vae_decodes_per_case=2, block_size=BLOCK,
                   evaluator_sha256=sha(__file__), metrics_sha256=sha(Path(__file__).with_name('e20_vae_fabric_score.py')))
     protocol = args.out / 'protocol.json'
@@ -222,7 +250,7 @@ def main():
         write(protocol, values)
     binding = sha(protocol)
     print('REFINED_FULL_READY', len(targets), dict(Counter(row['category'] for rows in shards.values() for row in rows)),
-          record['checkpoint_sha256'], flush=True)
+          CHECKPOINT_STEP, checkpoint_sha, flush=True)
     core, pipe, net = load_generator(args)
     qualify(args, pipe.vae, model, manifest, digest)
     lpips = load_lpips(args.assets / 'alexnet-owt-4df8aa71.pth', args.device)

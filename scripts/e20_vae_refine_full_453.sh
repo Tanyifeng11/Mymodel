@@ -4,7 +4,7 @@ set -euo pipefail
 project=/root/autodl-tmp/Mymodel
 family="$project/output_eval/e20_vae_edge_v11_20261203"
 trained="$family/v21_refined_paper_20261204"
-out="$trained/full_test_13201_20261205"
+out="$trained/full_test_13201_step4000_20261205"
 assets=/root/autodl-tmp/dyn32-stage/runtime/assets
 python=/root/autodl-tmp/dyn32-env/bin/python
 
