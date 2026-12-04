@@ -1,6 +1,7 @@
 """Capture E20 B-off native VAE latents on the GPU, once per condition."""
 
 import argparse
+from hashlib import sha256
 import importlib.util
 import inspect
 from pathlib import Path
@@ -102,7 +103,8 @@ def capture(args, manifest, manifest_hash):
         data.save_latent(args.run, pair, "gen", manifest_hash, native[0])
         row = dict(case=case, manifest_sha256=manifest_hash, latent_sha256=sha(path), seed=pair["seed"],
                    noise_sha256=noise_hash, cfg=7.0, sketch_scale=0.6, ddim_steps=50, b_enabled=False,
-                   scheduler_source_sha256=sha(Path(inspect.getsourcefile(type(pipe.scheduler)))))
+                   scheduler_source_sha256=sha(Path(inspect.getsourcefile(type(pipe.scheduler)))),
+                   online_rgb_sha256=sha256(np.asarray(picture).tobytes()).hexdigest())
         if pair["split"] == "dev":
             previous = np.asarray(data.rgb(args.run / "archived_off" / f"{case}.png"))
             delta = np.abs(np.asarray(picture).astype(np.int16) - previous)
@@ -125,7 +127,7 @@ def main():
     cli.add_argument("--device", default="cuda:0")
     cli.add_argument("--runtime-source", type=Path)
     cli.add_argument("--runtime-loader", type=Path)
-    cli.add_argument("--splits", nargs="+", choices=("train", "select", "dev", "palette"),
+    cli.add_argument("--splits", nargs="+", choices=("train", "select", "dev", "palette", "select_palette", "dev_palette"),
                      default=("train", "select", "dev", "palette"))
     args = cli.parse_args()
     if not args.device.startswith("cuda") or not torch.cuda.is_available():
