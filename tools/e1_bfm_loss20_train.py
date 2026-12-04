@@ -1,4 +1,4 @@
-"""Train the three epoch-20 regional-loss controls from the archived E2 initialization."""
+"""Train epoch-20 regional-loss controls from the archived E2 initialization."""
 
 import argparse
 import csv
@@ -24,6 +24,8 @@ BATCH_SIZE = 8
 EPOCH_STEPS = 5673
 TOTAL_STEPS = 20 * EPOCH_STEPS
 ARMS = {"base": (0.0, 0.0), "outside": (0.0, 0.03816244801608925), "inside": (0.10, 0.0)}
+PAPER_ARMS = {"doubled_foreground": dict(foreground=0.20, body=0.0, rest=0.0),
+              "replacement": dict(foreground=0.0, body=0.10, rest=0.03816244801608925)}
 PHASES = (
     (5 * EPOCH_STEPS, (1e-5, 5e-5), 500),
     (10 * EPOCH_STEPS, (2e-6, 1e-5), 0),
@@ -36,7 +38,7 @@ def revision():
     return subprocess.check_output(["git", "-C", str(joint.SOURCE), "rev-parse", "HEAD"], text=True).strip()
 
 
-def prepare(root):
+def prepare(root, paper_extra=False):
     reference = read(REFERENCE / "protocol.json")
     manifest = REFERENCE / "training_manifest.json"
     if (reference["total_updates"] != TOTAL_STEPS or reference["world"] != WORLD or
@@ -48,7 +50,7 @@ def prepare(root):
         source_sha256=sha(__file__), training_manifest=str(manifest), training_manifest_sha256=TRAIN_SHA,
         initialization_audit=read(joint.ROOT / "audit/initialization_preflight.json"),
         e1_sha256=reference["e1_sha256"], fusion_sha256=reference["fusion_sha256"],
-        arms={name: dict(body=body, rest=rest) for name, (body, rest) in ARMS.items()},
+        arms=PAPER_ARMS if paper_extra else {name: dict(body=body, rest=rest) for name, (body, rest) in ARMS.items()},
         trainable=reference["trainable"], frozen=reference["frozen"],
         optimizer=reference["optimizer"], precision=reference["precision"], dropout=reference["dropout"],
         seed=SEED, world=WORLD, effective_batch=BATCH_SIZE,
@@ -157,7 +159,7 @@ def train(root, arm, smoke_steps):
     loader = DataLoader(dataset, batch_size=1, sampler=sampler, num_workers=2, pin_memory=True)
     assert len(loader) == accumulation * EPOCH_STEPS
     style = VGGGramStyleLoss().to(acc.device).eval().requires_grad_(False)
-    body_weight, rest_weight = ARMS[arm]
+    weights = config["arms"][arm]
     # Accelerate wraps the optimizer, but each historical schedule is applied once per global update.
     unwrapped_optimizer = optimizer
     network, optimizer = acc.prepare(network, optimizer)
@@ -201,7 +203,10 @@ def train(root, arm, smoke_steps):
                 with acc.accumulate(network):
                     with acc.autocast():
                         raw, token = joint.core.losses(pipe, network, batch, rng, style)
-                        loss = raw["base"] + body_weight * raw["body"] + rest_weight * raw["rest"]
+                        objective = raw["base"]
+                        if "foreground" in weights:
+                            objective = raw["mse"] + raw["gram"] + .05 * raw["edge"] + weights["foreground"] * raw["color"]
+                        loss = objective + weights["body"] * raw["body"] + weights["rest"] * raw["rest"]
                     assert torch.isfinite(loss).item(), token
                     acc.backward(loss)
                     if acc.sync_gradients:
@@ -264,11 +269,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("prepare", "train"))
     parser.add_argument("--root", type=Path, default=ROOT)
-    parser.add_argument("--arm", choices=ARMS)
+    parser.add_argument("--arm", choices=(*ARMS, *PAPER_ARMS))
+    parser.add_argument("--paper-extra", action="store_true")
     parser.add_argument("--smoke-steps", type=int, choices=(1, 3))
     args = parser.parse_args()
     if args.action == "prepare":
-        prepare(args.root)
+        prepare(args.root, args.paper_extra)
     elif args.arm:
         train(args.root, args.arm, args.smoke_steps)
     else:
