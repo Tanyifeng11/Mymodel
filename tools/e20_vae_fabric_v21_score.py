@@ -29,7 +29,7 @@ def palette_cases(args, vae, pairs, digest):
             for p in pairs if p['endpoint'] == 'original']
 
 
-def decode(vae, model, example, arm):
+def decode(vae, model, example, arm, _mask=None):
     if model is None:
         return pixels(example.standard)
     result, _ = prediction(vae, model, example, example.swatch, 'blind' if arm == 'blind' else 'fabric',
@@ -45,7 +45,7 @@ def palette_stats(rows, arms):
 
 
 @torch.inference_mode()
-def palette_evaluate(args, vae, swaps, models, folder=None):
+def palette_evaluate(args, vae, swaps, models, folder=None, *, frame_decoder=decode):
     results = []
     for p, first_cpu, second_cpu in swaps:
         mask = data.get_mask(args.run, p)
@@ -53,8 +53,8 @@ def palette_evaluate(args, vae, swaps, models, folder=None):
         first, second = first_cpu.to(args.device), second_cpu.to(args.device)
         row, panel = {}, {}
         for arm, model in models.items():
-            x = decode(vae, model, first, arm)
-            y = decode(vae, model, second, arm)
+            x = frame_decoder(vae, model, first, arm, mask)
+            y = frame_decoder(vae, model, second, arm, mask)
             before = palette_preferences(x, mask, r0, r1)
             after = palette_preferences(y, mask, r1, r0)
             row[arm] = dict(original=before, swapped=after, delta_p=(before + after) / 2, both=before > 0 and after > 0)
@@ -190,25 +190,27 @@ def acceptance(groups, palette):
 
 
 @torch.inference_mode()
-def evaluate(args, vae, models, pairs, swaps, baseline, *, phase):
+def evaluate(args, vae, models, pairs, swaps, baseline, *, phase, frame_decoder=decode,
+             output_dir=None, write_images=True, write_visuals=True, require_archived_baseline=True):
     assert all(p['split'] == ('select' if phase == 'select' else 'dev') for p, _ in pairs)
     arms = {'standard': None, **models}
-    folder = None if phase == 'select' else args.run / ('evaluation' if phase == 'dev' else 'ablation')
+    folder = None if phase == 'select' else output_dir or args.run / ('evaluation' if phase == 'dev' else 'ablation')
     final = folder is not None
     review = {'pants_153260240', 'pants_157733204', 'pants_165282261'}
-    if final:
+    if final and write_visuals:
         for category in data.CATEGORIES:
             striped = [p['case_id'] for p, _ in pairs if p['category'] == category
                        and re.search(r'\b(?:stripe[sd]?|pinstripe[sd]?)\b', p['caption'].lower())]
             review.update(striped[:2])
-        prior = {r['case_id']: r for r in read(args.run.parent / 'vae_edge_v11_580_full_per_pair.json')}
+    prior = ({r['case_id']: r for r in read(args.run.parent / 'vae_edge_v11_580_full_per_pair.json')}
+             if final and require_archived_baseline else None)
     rows, buffers, extracted = [], {a: [] for a in ('gt', *arms)}, {a: [] for a in ('gt', *arms)}
     for index, (p, cached) in enumerate(pairs, 1):
         case = p['case_id']
         example = cached.to(args.device)
-        frames = {arm: decode(vae, model, example, arm) for arm, model in arms.items()}
         gt = data.rgb(args.run / 'bf_inputs' / p['gt'])
         mask = data.get_mask(args.run, p)
+        frames = {arm: frame_decoder(vae, model, example, arm, mask) for arm, model in arms.items()}
         deep = cv2.erode(mask.astype(np.uint8), DEEP_KERNEL).astype(bool)
         safe = example.safe[0, 0].cpu().numpy()
         observed = metrics(frames, gt, mask, safe, example.swatch, args.lpips, args.device)
@@ -220,12 +222,14 @@ def evaluate(args, vae, models, pairs, swaps, baseline, *, phase):
         rows.append(dict(case_id=case, category=p['category'], scores=observed, true_band_rms=rms(np.asarray(gt)),
                          rgb_sha256={arm: image_sha_rgb(frame) for arm, frame in frames.items()}))
         if final:
-            assert rows[-1]['rgb_sha256']['standard'] == prior[case]['rgb_sha256']['standard']
-            for arm in models:
-                target = folder / 'images' / arm / f'{case}.png'
-                target.parent.mkdir(parents=True, exist_ok=True)
-                Image.fromarray(frames[arm]).save(target)
-            if case in review:
+            if prior is not None:
+                assert rows[-1]['rgb_sha256']['standard'] == prior[case]['rgb_sha256']['standard']
+            if write_images:
+                for arm in models:
+                    target = folder / 'images' / arm / f'{case}.png'
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    Image.fromarray(frames[arm]).save(target)
+            if write_visuals and case in review:
                 last = next(reversed(models))
                 save_inspection(folder / 'visuals', p, {'real': np.asarray(gt), **frames}, observed[last], safe)
         if index % 8 == 0 or index == len(pairs):
@@ -236,7 +240,8 @@ def evaluate(args, vae, models, pairs, swaps, baseline, *, phase):
             print('FABRIC_V21_DEV_SCORED', phase, index, len(pairs), flush=True)
     features = {arm: np.concatenate(parts) for arm, parts in extracted.items()}
     assert all(v.shape == (len(rows), 2048) and np.isfinite(v).all() for v in features.values())
-    palette = palette_evaluate(args, vae, swaps, arms, folder)
+    palette = palette_evaluate(args, vae, swaps, arms, folder if write_visuals else None,
+                               frame_decoder=frame_decoder)
     total_fid = _fids(features['gt'], {a: features[a] for a in arms})
     measured = {arm: dict(**{key: point_values(rows, key, arm) for key in PRIMARY}, fid=total_fid[arm]['fid'],
                           palette=palette['groups']['all'][arm]) for arm in arms}
@@ -248,7 +253,7 @@ def evaluate(args, vae, models, pairs, swaps, baseline, *, phase):
         return measured
 
     comparisons = [(a, 'standard') for a in models]
-    if 'fabric' in models:
+    if {'fabric', 'blind'} <= models.keys():
         comparisons.append(('fabric', 'blind'))
     palette['comparisons'] = palette_intervals(palette, comparisons)
     groups = summarize(rows, comparisons)
@@ -266,10 +271,11 @@ def evaluate(args, vae, models, pairs, swaps, baseline, *, phase):
             if key in ci:
                 result[key]['fid']['ci95'] = ci[key]
     groups['band_rms_target'] = float(np.mean([r['true_band_rms'] for r in rows if r['true_band_rms'] is not None]))
-    passed = acceptance(groups, palette) if phase == 'dev' else None
+    passed = acceptance(groups, palette) if phase == 'dev' and {'fabric', 'blind'} <= models.keys() else None
     write(folder / 'per_pair.json', rows)
     write(folder / 'palette.json', palette)
     np.savez_compressed(folder / 'pool3.npz', case_id=np.asarray([r['case_id'] for r in rows]), **features)
     write(folder / 'scores.json', dict(pairs=len(rows), palette_pairs=palette['pairs'], groups=groups, acceptance=passed,
-                                       bootstrap_replicates=BOOTSTRAPS, visual_cases=sorted(review), unet_forwards=0))
+                                       bootstrap_replicates=BOOTSTRAPS, visual_cases=sorted(review) if write_visuals else [],
+                                       unet_forwards=0))
     print('FABRIC_V21_EVALUATED', phase, len(rows), palette['pairs'], passed, flush=True)
