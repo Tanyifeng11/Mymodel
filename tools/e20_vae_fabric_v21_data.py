@@ -69,6 +69,10 @@ def materialize(args, p, prior):
     if prior is not None:
         link_checked(args.previous / 'masks' / f'{case}.png', mask, prior['mask_sha256'])
         link_checked(args.previous / 'references' / f'{case}.png', texture, prior['reference_hashes']['original'])
+    elif args.assets is not None:
+        folder = args.assets / 'cases' / case
+        link_checked(folder / 'mask.png', mask, p['mask_sha256'])
+        link_checked(folder / 'original_ref.png', texture, p['reference_hashes']['original'])
     else:
         if not mask.is_file():
             mask.parent.mkdir(parents=True, exist_ok=True)
@@ -269,6 +273,7 @@ def main():
     parser.add_argument('--previous', type=Path)
     parser.add_argument('--cohort', type=Path)
     parser.add_argument('--data', type=Path)
+    parser.add_argument('--assets', type=Path, help='Verified original Train-Head case assets.')
     parser.add_argument('--vae', type=Path)
     parser.add_argument('--device', default='cuda:0')
     args = parser.parse_args()
