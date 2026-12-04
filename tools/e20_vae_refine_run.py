@@ -90,7 +90,8 @@ def contract_for(args, label, manifest_sha, order_sha):
                 seed=42, warmup=WARMUP, lr=[1e-4, 1e-5], weight_decay=1e-4,
                 losses=LOSS_WEIGHTS, loss_support='safe', color_aug=0,
                 trainer_sha256=sha(Path(__file__)), model_sha256=sha(Path('models/e20_vae_refine.py')),
-                training_split='train', selection_split='select', model_base=args.base)
+                training_split='train', selection_split='select', model_base=args.base,
+                matched_selection_step=args.matched_selection_step)
 
 
 def selected_model(args, label, expected):
@@ -151,9 +152,12 @@ def train_variant(args, vae, criterion, train, sketches, selection, swaps, basel
             write(folder / 'validation.json', history)
             print('E20_REFINER_SELECT', label, step, stats[label], flush=True)
     assert len(history) == STEPS // CHECKPOINT_EVERY and all(w.grad is None for w in vae.parameters())
-    best = max(history, key=lambda record: select_key(record, baseline['summary']))
+    preferred = max(history, key=lambda record: select_key(record, baseline['summary']))
+    best = (preferred if args.matched_selection_step is None else
+            next(row for row in history if row['step'] == args.matched_selection_step))
     checkpoint = folder / f'step{best["step"]:04}.pt'
     write(folder / 'result.json', dict(contract=contract, updates=STEPS, history=history, selected=best,
+                                       preferred_step=preferred['step'],
                                        parameters=sum(w.numel() for w in model.parameters()),
                                        checkpoint_sha256=sha(checkpoint), unet_forwards=0, vae_frozen=True))
     print('E20_REFINER_TRAINED', label, 'selected', best['step'], flush=True)
@@ -207,7 +211,10 @@ def main():
         parser.add_argument(f'--{key}', type=Path, required=True)
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--base', choices=('dtrs', 'base'), default='dtrs')
+    parser.add_argument('--matched-selection-step', type=int, choices=range(CHECKPOINT_EVERY, STEPS + 1, CHECKPOINT_EVERY))
     args = parser.parse_args()
+    if (args.base == 'base') != (args.matched_selection_step is not None):
+        parser.error('Match the Base checkpoint step to the frozen DTRS selection.')
     torch.set_num_threads(int(os.environ.get('OMP_NUM_THREADS', '4')))
     cv2.setNumThreads(1)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -217,6 +224,7 @@ def main():
     args.cache = args.run
     manifest_path = args.run / 'manifest.json'
     manifest, digest = read(manifest_path), sha(manifest_path)
+    assert manifest.get('generator', 'dtrs') == args.base
     check = read(args.run / 'cache_qualification.json')
     assert check['passed'] and check['manifest_sha256'] == digest
     rows = {key: [p for p in manifest['pairs'] if p['split'] == key] for key in manifest['splits']}
