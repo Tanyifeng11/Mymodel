@@ -1,7 +1,7 @@
 """Screen and register the BF-Fashion independent four-category panel."""
 
 import argparse
-from collections import Counter, defaultdict
+from collections import defaultdict
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -55,8 +55,12 @@ def exclusion_sources(files, universe):
 def linked_nodes(args):
     for row in jsonlines(args.audit / 'exact_duplicates.jsonl'):
         yield row['samples']
-    for row in jsonlines(args.audit / 'near_duplicate_pairs_h4.jsonl'):
-        yield row['left'] + row['right']
+    candidates = [args.audit / 'near_duplicate_pairs_h4.jsonl']
+    if args.sketch_links:
+        candidates.append(args.sketch_links)
+    for file in candidates:
+        for row in jsonlines(file):
+            yield row['left'] + row['right']
 
 
 def main():
@@ -64,6 +68,7 @@ def main():
     for name in ('official', 'audit', 'full_inputs', 'out'):
         parser.add_argument(f'--{name.replace("_", "-")}', type=Path, required=True)
     parser.add_argument('--used', type=Path, nargs='+', required=True)
+    parser.add_argument('--sketch-links', type=Path)
     parser.add_argument('--draw', action='store_true')
     args = parser.parse_args()
     registered = jsonlines(args.official)
@@ -127,6 +132,9 @@ def main():
                   filtered_by_caption_or_bad_input=len(official) - len(eligible),
                   known_development_roots=len(known), unresolved_cross_split_ids=len(disputed),
                   eligible_families=counts, q=q, selected=[])
+    if args.sketch_links:
+        report['family_evidence'].append('sketch_DCT_pHash_lanczos_32px_distance_le_4')
+        report['sketch_links_sha256'] = sha(args.sketch_links)
     if args.draw:
         rng = random.Random(42)
         for key in CATEGORIES:

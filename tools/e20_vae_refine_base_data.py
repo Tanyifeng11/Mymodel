@@ -3,6 +3,8 @@
 import argparse
 from pathlib import Path
 
+import torch
+
 from tools import e20_vae_edge_data as data
 from tools.e20_vae_fabric_v21_data import materialize
 from tools.e2_fft_experiment import read, sha, write
@@ -41,7 +43,10 @@ def main():
         for row in originals:
             if row['split'] in ('train', 'select'):
                 latent = data.cached_latent(args.reuse_real, row, 'real', source_sha)
-                data.save_latent(args.run, row, 'real', digest, latent)
+                if not data.latent_path(args.run, 'real', row).is_file():
+                    data.save_latent(args.run, row, 'real', digest, latent)
+                else:
+                    assert torch.equal(data.cached_latent(args.run, row, 'real', digest), latent)
                 reused += 1
     write(args.run / 'base_preparation.json', dict(generator_checkpoint=str(checkpoint),
           generator_sha256=generator_sha, dtrs_manifest_sha256=source_sha, manifest_sha256=digest,
