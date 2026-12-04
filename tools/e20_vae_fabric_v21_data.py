@@ -71,11 +71,13 @@ def materialize(args, p, prior):
         link_checked(args.previous / 'references' / f'{case}.png', texture, prior['reference_hashes']['original'])
     else:
         if not mask.is_file():
+            mask.parent.mkdir(parents=True, exist_ok=True)
             sketch = args.run / 'bf_inputs' / p['sketch']
             garment = prepare_evaluation_masks(data.SIZE, sketch_path=str(sketch), mask_policy='sketch_only')['garment']
             assert garment is not None and garment.any(), case
             Image.fromarray(garment.astype(np.uint8) * 255).save(mask)
         if not texture.is_file():
+            texture.parent.mkdir(parents=True, exist_ok=True)
             data.rgb(args.run / 'bf_inputs' / p['texture'], Image.Resampling.BICUBIC).save(texture)
         data.check_rgb_source(mask, p['mask_sha256'])
         data.check_rgb_source(texture, p['reference_hashes']['original'])
