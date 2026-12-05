@@ -172,10 +172,10 @@ def bind_worker(args):
     if args.device == "cpu" and world == 1:
         return 0, {"rank":0, "device":"cpu", "name":"CPU", "node":socket.gethostname(),
                    "job_id":os.getenv("SLURM_JOB_ID")}
-    if not (args.device == "cuda" and torch.cuda.is_available() and world in (1, 4) and
+    if not (args.device == "cuda" and torch.cuda.is_available() and world in (1, 2, 4) and
             int(os.getenv("LOCAL_WORLD_SIZE", "1")) == world and rank == local and
             0 <= rank < world and torch.cuda.device_count() == world):
-        raise ValueError("Use one visible GPU or launch one process per GPU on a single four-GPU node")
+        raise ValueError("Use one visible GPU or launch one process per GPU on a single two- or four-GPU allocation")
     torch.cuda.set_device(local)
     args.device = f"cuda:{local}"
     # Only metadata and synchronization travel over Gloo. All model forwards run
@@ -351,8 +351,8 @@ def run(args):
         if args.world > 1:
             workers = [None] * args.world
             dist.all_gather_object(workers, worker)
-            if len({w["node"] for w in workers}) != 1 or len({w["visible_id"] for w in workers}) != 4:
-                raise ValueError("Expected four distinct visible GPU devices on one allocated node")
+            if len({w["node"] for w in workers}) != 1 or len({w["visible_id"] for w in workers}) != args.world:
+                raise ValueError("Expected a distinct visible GPU per scoring rank on one allocated node")
         if rank == 0:
             args.output.mkdir(parents=True, exist_ok=True)
             if os.name == "posix":
@@ -394,12 +394,14 @@ def main():
                 panels["five_categories"]["n"] != 5 or
                 panels["five_categories"]["counts_by_category"] != dict(dict.fromkeys(COUNTS, 1), bag=1)):
             raise ValueError("Unexpected legacy five-example smoke receipt")
-        if protocol.get("feature_workers") == 4:
+        world = protocol.get("feature_workers")
+        if world in (2, 4):
             ranks = summary["scoring_ranks"]
-            if ([(r["rank"], r["device"], r["n"]) for r in ranks] !=
-                    [(i, f"cuda:{i}", 1) for i in range(4)] or
-                    len({r["visible_id"] for r in ranks}) != 4 or summary["distribution_rank"] != 0):
-                raise ValueError("Missing four distinct one-product CUDA scoring receipts")
+            expected = [(i, f"cuda:{i}", sum(end - start for start, end in chunks_for(4, i, world)))
+                        for i in range(world)]
+            if ([(r["rank"], r["device"], r["n"]) for r in ranks] != expected or
+                    len({r["visible_id"] for r in ranks}) != world or summary["distribution_rank"] != 0):
+                raise ValueError("Missing distinct CUDA scoring receipts for all smoke products")
         for name, key in (("protocol.json","protocol_sha256"), ("per_image.csv","per_image_sha256"),
                           ("features.npz","features_sha256")):
             if sha(root/name) != summary[key]:
