@@ -129,7 +129,7 @@ def prepare():
     print('PREPARED',len(train),len(cases),flush=True)
 
 
-def load_network(device, checkpoint=None):
+def load_network(device, checkpoint=None, *, fresh_fusion=False):
     import torch
     from types import SimpleNamespace
     from models.bf_sd_skip import BFSkipFusion, BFSDNetwork
@@ -157,7 +157,9 @@ def load_network(device, checkpoint=None):
             for p in processor.parameters(): p.requires_grad_(True)
     torch.manual_seed(42)
     adapter = BFSkipFusion().to(device)
-    adapter.fusion.load_state_dict(torch.load(ROOT/'initialization/bf_fusion.pt',map_location='cpu'),strict=True)
+    if not fresh_fusion:
+        adapter.fusion.load_state_dict(
+            torch.load(ROOT/'initialization/bf_fusion.pt',map_location='cpu'),strict=True)
     network = BFSDNetwork(pipe.unet,adapter)
     if checkpoint:
         network.load_trainable(torch.load(checkpoint,map_location='cpu')['network'])
@@ -214,7 +216,15 @@ def losses(pipe, network, batch, rng, style, audit_mode=False):
         index=int(batch['dataset_index'][0]),t=int(t[0]),drop=drop,noise_sha256=digest(noise))
 
 
-def train(arm, preflight=False):
+def checkpoint_state(network, *, include_fusion_buffers=False):
+    state = network.trainable_state()
+    if include_fusion_buffers:
+        state.update({name: value.detach().cpu() for name, value in network.named_buffers()
+                      if name.startswith('adapter.fusion.')})
+    return state
+
+
+def train(arm, preflight=False, *, mmd_data=None):
     import torch
     from torch.utils.data import DataLoader,DistributedSampler
     from accelerate import Accelerator
@@ -232,13 +242,19 @@ def train(arm, preflight=False):
     torch.cuda.set_device(acc.local_process_index)
     torch.backends.cuda.matmul.allow_tf32=False
     torch.backends.cudnn.allow_tf32=False
-    pipe,network = load_network(acc.device)
+    pipe,network = load_network(acc.device, fresh_fusion=mmd_data is not None)
     params = [p for p in network.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(params,lr=5e-5,betas=(.9,.999),eps=1e-8,weight_decay=.01)
     lr = get_scheduler('cosine',optimizer=optimizer,num_warmup_steps=500,num_training_steps=config['updates'])
-    dataset = JointTextureDataset(str(ROOT/'training_manifest.json'),pipe.tokenizer,str(PROJECT.parent/'datasets/BF/training'),
-                                 width=384,height=512,texture_preprocess_mode='plain_resize',mask_cache=str(MASKS))
+    data_root = mmd_data or PROJECT.parent/'datasets/BF/training'
+    dataset = JointTextureDataset(str(ROOT/'training_manifest.json'),pipe.tokenizer,str(data_root),
+                                 width=384,height=512,texture_preprocess_mode='plain_resize',
+                                 mask_cache=None if mmd_data is not None else str(MASKS))
     sampler = DistributedSampler(dataset,num_replicas=world,rank=acc.process_index,seed=42,drop_last=False)
+    if mmd_data is not None:
+        # Pad the shuffled epoch to a complete effective batch, so every row is seen.
+        sampler.num_samples = ((len(dataset) + 7) // 8) * accumulation
+        sampler.total_size = world * sampler.num_samples
     loader = DataLoader(dataset,batch_size=1,sampler=sampler,num_workers=2,pin_memory=True)
     assert len(loader)%accumulation==0
     style = VGGGramStyleLoss().to(acc.device).eval().requires_grad_(False)
@@ -247,7 +263,9 @@ def train(arm, preflight=False):
     source_hashes={p:sha(SOURCE/p) for p in ['models/bf_original_fusion.py','models/bf_sd_skip.py',
                    'tools/bf_t3_three_arm.py','train_GAM_texture_joint.py','adapter/attention_processor.py']}
     initial = hashlib.sha256()
-    for name,value in network.trainable_state().items(): initial.update(name.encode()+value.numpy().tobytes())
+    initial_state = checkpoint_state(network, include_fusion_buffers=mmd_data is not None)
+    for name,value in initial_state.items(): initial.update(name.encode()+value.numpy().tobytes())
+    del initial_state
     initial_sha = initial.hexdigest()
     rng = torch.Generator(device=acc.device).manual_seed(42000+acc.process_index)
     stream = '0'*64
@@ -255,7 +273,7 @@ def train(arm, preflight=False):
     resume = folder/'latest.pt'
     if resume.exists() and not preflight:
         state = torch.load(resume,map_location='cpu')
-        assert state['world']==world
+        assert state['world']==world and state['initial_sha256']==initial_sha
         network.load_trainable(state['network'])
         optimizer.load_state_dict(state['optimizer'])
         lr.load_state_dict(state['scheduler'])
@@ -276,7 +294,8 @@ def train(arm, preflight=False):
         if world>1: torch.distributed.all_gather_object(chains,stream)
         else: chains[0]=stream
         if acc.is_main_process:
-            value = dict(network=acc.unwrap_model(network).trainable_state(),optimizer=optimizer.state_dict(),
+            current = checkpoint_state(acc.unwrap_model(network), include_fusion_buffers=mmd_data is not None)
+            value = dict(network=current,optimizer=optimizer.state_dict(),
                          scheduler=lr.state_dict(),rngs=states,stream_hashes=chains,step=step,world=world,initial_sha256=initial_sha)
             tmp=folder/'latest.tmp'
             torch.save(value,tmp);tmp.replace(resume)
@@ -327,7 +346,8 @@ def train(arm, preflight=False):
                 if acc.is_main_process and (step<=3 or step%25==0):
                     write(folder/'progress.json',record)
                     print('TRAIN',arm,json.dumps(record),flush=True)
-                if step%1000==0 or step==total: save(step,step==total)
+                if step%1000==0 or step==total or (mmd_data is not None and step%updates_per_epoch==0):
+                    save(step,step==total)
                 if step>=total: break
         skip_batches=0
         epoch+=1
