@@ -356,6 +356,7 @@ def parse_args():
     parser.add_argument("--pretrained_color_adapter_path", type=str, default=None)
     parser.add_argument("--resume_from_checkpoint", type=str, default=None)
     parser.add_argument("--data_json_file", type=str, required=True)
+    parser.add_argument("--validation_data_json_file", type=str, default=None)
     parser.add_argument("--data_root_path", type=str, default="", required=True)
     parser.add_argument("--image_encoder_path", type=str, default="openai/clip-vit-large-patch14")
     parser.add_argument("--output_dir", type=str, default="output")
@@ -366,6 +367,8 @@ def parse_args():
     parser.add_argument("--learning_rate", type=float, default=1e-4)
     parser.add_argument("--weight_decay", type=float, default=1e-2)
     parser.add_argument("--num_train_epochs", type=int, default=100)
+    parser.add_argument("--max_train_steps", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--train_batch_size", type=int, default=8)
     parser.add_argument("--dataloader_num_workers", type=int, default=0)
     parser.add_argument("--i_drop_rate", type=float, default=0.05)
@@ -480,12 +483,18 @@ def run_texture_validation(accelerator, args, texture_adapter, tokenizer, text_e
 
 def main():
     args = parse_args()
+    if args.seed is not None:
+        from accelerate.utils import set_seed
+
+        set_seed(args.seed)
+    if args.max_train_steps < 0:
+        raise ValueError("max_train_steps must be nonnegative")
 
     logging_dir = Path(args.output_dir, args.logging_dir)
     accelerator_project_config = ProjectConfiguration(project_dir=args.output_dir, logging_dir=logging_dir)
     accelerator = Accelerator(
         mixed_precision=args.mixed_precision,
-        log_with=args.report_to,
+        log_with=None if args.report_to == "none" else args.report_to,
         project_config=accelerator_project_config,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
     )
@@ -621,6 +630,8 @@ def main():
 
     num_update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
     max_train_steps = args.num_train_epochs * num_update_steps_per_epoch
+    if args.max_train_steps:
+        max_train_steps = min(max_train_steps, args.max_train_steps)
     lr_scheduler = get_scheduler(
         args.lr_scheduler,
         optimizer=optimizer,
@@ -684,7 +695,7 @@ def main():
     elif pretrained_adapter_path is not None:
         global_step = parse_step_from_ckpt_path(pretrained_adapter_path)
 
-    with open(args.data_json_file, "r", encoding="utf-8") as f:
+    with open(args.validation_data_json_file or args.data_json_file, "r", encoding="utf-8") as f:
         raw_items = json.load(f)
 
     val_items = []
@@ -700,6 +711,8 @@ def main():
         )
 
     for epoch in range(first_epoch, args.num_train_epochs):
+        if global_step >= max_train_steps:
+            break
         accelerator.print(f"[train] epoch {epoch + 1}/{args.num_train_epochs} started")
         begin = time.perf_counter()
 
@@ -771,6 +784,8 @@ def main():
                 loss = loss_eps + args.lambda_texture_style * loss_style + args.lambda_texture_global * loss_global
 
                 avg_loss = accelerator.gather(loss.detach().repeat(bsz)).mean().item()
+                if not math.isfinite(avg_loss):
+                    raise FloatingPointError(f"Non-finite texture adapter loss at step {global_step}")
                 accelerator.backward(loss)
 
                 if accelerator.sync_gradients:
@@ -823,6 +838,8 @@ def main():
                         save_training_checkpoint(accelerator, texture_adapter, save_dir, meta=checkpoint_meta)
 
             begin = time.perf_counter()
+            if global_step >= max_train_steps:
+                break
 
         epoch_save_dir = os.path.join(args.output_dir, f"checkpoint-epoch-{epoch + 1}")
         save_training_checkpoint(accelerator, texture_adapter, epoch_save_dir, meta=checkpoint_meta)
