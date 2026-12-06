@@ -18,7 +18,7 @@ from PIL import Image
 from transformers import CLIPImageProcessor
 from accelerate import Accelerator
 from accelerate.logging import get_logger
-from accelerate.utils import ProjectConfiguration
+from accelerate.utils import DistributedDataParallelKwargs, ProjectConfiguration
 from diffusers import AutoencoderKL, DDPMScheduler, UNet2DConditionModel
 from diffusers.optimization import get_scheduler
 from transformers import CLIPTextModel, CLIPTokenizer, CLIPVisionModelWithProjection
@@ -355,6 +355,7 @@ def parse_args():
     parser.add_argument("--pretrained_texture_adapter_path", type=str, default=None)
     parser.add_argument("--pretrained_color_adapter_path", type=str, default=None)
     parser.add_argument("--resume_from_checkpoint", type=str, default=None)
+    parser.add_argument("--resume_epoch_boundary_only", action="store_true")
     parser.add_argument("--data_json_file", type=str, required=True)
     parser.add_argument("--validation_data_json_file", type=str, default=None)
     parser.add_argument("--data_root_path", type=str, default="", required=True)
@@ -497,6 +498,8 @@ def main():
         log_with=None if args.report_to == "none" else args.report_to,
         project_config=accelerator_project_config,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
+        step_scheduler_with_optimizer=False,
+        kwargs_handlers=[DistributedDataParallelKwargs(find_unused_parameters=True)],
     )
 
     if accelerator.is_main_process and args.output_dir is not None:
@@ -620,15 +623,23 @@ def main():
         texture_crop_scale_max=args.texture_crop_scale_max,
     )
 
+    sampler = None
+    if accelerator.num_processes > 1 and args.seed is not None:
+        from tools.e2a_attr_runtime import EpochSampler
+
+        sampler = EpochSampler(train_dataset, args.seed)
     train_dataloader = torch.utils.data.DataLoader(
         train_dataset,
-        shuffle=True,
+        sampler=sampler,
+        shuffle=sampler is None,
         collate_fn=collate_fn,
         batch_size=args.train_batch_size,
         num_workers=args.dataloader_num_workers,
     )
 
-    num_update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
+    num_update_steps_per_epoch = math.ceil(
+        len(train_dataloader) / (accelerator.num_processes * args.gradient_accumulation_steps)
+    )
     max_train_steps = args.num_train_epochs * num_update_steps_per_epoch
     if args.max_train_steps:
         max_train_steps = min(max_train_steps, args.max_train_steps)
@@ -677,6 +688,8 @@ def main():
         accelerator.load_state(args.resume_from_checkpoint)
 
         global_step = parse_step_from_ckpt_path(args.resume_from_checkpoint)
+        if args.resume_epoch_boundary_only and (global_step <= 0 or global_step % num_update_steps_per_epoch):
+            raise ValueError("GPU-count changes must resume at a saved epoch boundary")
         resume_global_step = global_step * args.gradient_accumulation_steps
         first_epoch = global_step // num_update_steps_per_epoch
         resume_step_in_epoch = resume_global_step % (num_update_steps_per_epoch * args.gradient_accumulation_steps)
@@ -714,6 +727,8 @@ def main():
         if global_step >= max_train_steps:
             break
         accelerator.print(f"[train] epoch {epoch + 1}/{args.num_train_epochs} started")
+        if sampler is not None:
+            train_dataloader.set_epoch(epoch)
         begin = time.perf_counter()
 
         for step, batch in enumerate(train_dataloader):
@@ -792,7 +807,8 @@ def main():
                     accelerator.clip_grad_norm_(params_to_opt, args.max_grad_norm)
 
                 optimizer.step()
-                lr_scheduler.step()
+                if accelerator.sync_gradients and not accelerator.optimizer_step_was_skipped:
+                    lr_scheduler.step()
                 optimizer.zero_grad()
 
                 if accelerator.sync_gradients:
@@ -812,13 +828,14 @@ def main():
                         step=global_step,
                     )
 
-                    if accelerator.is_main_process and (global_step % args.log_every_n_steps == 0 or global_step == 1):
+                    if accelerator.is_main_process and (global_step % args.log_every_n_steps == 0 or step < args.gradient_accumulation_steps):
                         accelerator.print(
                             f"[train] step={global_step} epoch={epoch + 1}/{args.num_train_epochs} "
                             f"loss={avg_loss:.4f} lr={optimizer.param_groups[0]['lr']:.2e}"
                         )
 
-                    if accelerator.is_main_process and global_step % args.validation_steps == 0:
+                    if (accelerator.is_main_process and args.validation_steps > 0
+                            and global_step % args.validation_steps == 0):
                         run_texture_validation(
                             accelerator,
                             args,

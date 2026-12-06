@@ -1050,6 +1050,8 @@ def main():
 
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--attr_audit", type=str, default=None)
+    ap.add_argument("--schedule_per_update", action="store_true",
+                    help="Advance the learning-rate scheduler once per optimizer update across all ranks.")
     ap.add_argument("--attr_mask_cache", type=str, default=None)
     args = ap.parse_args()
     if args.seed is not None:
@@ -1082,6 +1084,7 @@ def main():
         mixed_precision=accelerator_mixed_precision,
         project_config=accelerator_project_config,
         log_with=log_with,
+        step_scheduler_with_optimizer=not args.schedule_per_update,
         kwargs_handlers=[ddp_kwargs] + ([GradScalerKwargs(init_scale=128.0, growth_interval=1000000000)] if args.attr_audit else []),
     )
 
@@ -1794,7 +1797,8 @@ def main():
                     )
                     optimizer.step()
                     runtime.check_update(optimizer, global_step)
-                    lr_scheduler.step()
+                    if not args.schedule_per_update or not accelerator.optimizer_step_was_skipped:
+                        lr_scheduler.step()
                     optimizer.zero_grad()
                 else:
                     grad_norm = None
