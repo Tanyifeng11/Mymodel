@@ -144,7 +144,7 @@ def load_frozen(args,core):
     return pipe,network
 
 
-def image(args,core,pipe,network,pair,features,scale=.6):
+def image(args,core,pipe,network,pair,features,scale=.6,*,output_type='pil'):
     network.adapter.features=features
     latent=torch.randn((1,4,64,48),device=args.device,dtype=torch.float16,
         generator=torch.Generator(device=args.device).manual_seed(pair['seed']))
@@ -152,7 +152,8 @@ def image(args,core,pipe,network,pair,features,scale=.6):
     value=pipe(ref_image=core.tensor(Path(args.data)/pair['sketch']).to(args.device).half(),
         prompt=pair['caption'],texture_clip_image=None,texture_embeds=None,null_prompt='',negative_prompt=' worst quality, low quality',
         width=384,height=512,num_images_per_prompt=1,guidance_scale=7.,sketch_scale=scale,ipa_scale=0.,latents=latent,
-        generator=torch.Generator(device=args.device).manual_seed(pair['seed']),num_inference_steps=50)[0]
+        generator=torch.Generator(device=args.device).manual_seed(pair['seed']),num_inference_steps=50,
+        output_type=output_type)[0]
     network.adapter.clear()
     return value,digest
 

@@ -877,6 +877,8 @@ class IMAGGarment(StableDiffusionPipeline):
             self.spatial_injection.disable()
         if final_vae_latent_callback is not None:
             final_vae_latent_callback(latents.detach().clone())
+        if output_type == 'native_vae_latent':
+            return latents
         if vae_edge is None:
             image = self.vae.decode(latents, return_dict=False)[0]
         else:

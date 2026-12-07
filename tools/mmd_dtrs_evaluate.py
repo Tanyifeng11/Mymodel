@@ -56,6 +56,18 @@ def output_image(folder, key):
     return folder / "images" / f"{key}.png"
 
 
+def load_evaluation_network(args, checkpoint):
+    pipe, network = core.load_network(args.device, fresh_fusion=True)
+    payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    expected = core.checkpoint_state(network, include_fusion_buffers=True)
+    if expected.keys() != payload["network"].keys():
+        raise ValueError("Incomplete MMD DTRS checkpoint.")
+    network.load_trainable(payload["network"])
+    del expected, payload
+    prepare_inference(args, pipe, network)
+    return pipe, network
+
+
 @torch.inference_mode()
 def render(args, rows, folder, checkpoint):
     pending = []
@@ -70,14 +82,7 @@ def render(args, rows, folder, checkpoint):
     if not pending:
         return
 
-    pipe, network = core.load_network(args.device, fresh_fusion=True)
-    payload = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    expected = core.checkpoint_state(network, include_fusion_buffers=True)
-    if expected.keys() != payload["network"].keys():
-        raise ValueError("Incomplete MMD DTRS checkpoint.")
-    network.load_trainable(payload["network"])
-    del expected, payload
-    prepare_inference(args, pipe, network)
+    pipe, network = load_evaluation_network(args, checkpoint)
     for index, row in enumerate(pending, 1):
         key = row["id"]
         sketch = verify_file(args, row, "sketch")
@@ -107,10 +112,12 @@ def open_rgb(path):
 
 
 @torch.inference_mode()
-def measure_shard(args, rows, folder):
+def measure_shard(args, rows, folder, *, truth_features=None, lpips=None, inception=None):
     assets = Path.home() / ".cache/torch/hub/checkpoints"
-    lpips = load_lpips(assets / "alexnet-owt-4df8aa71.pth", args.device)
-    inception = load_inception(assets / "pt_inception-2015-12-05-6726825d.pth", args.device)
+    if lpips is None:
+        lpips = load_lpips(assets / "alexnet-owt-4df8aa71.pth", args.device)
+    if inception is None:
+        inception = load_inception(assets / "pt_inception-2015-12-05-6726825d.pth", args.device)
     buffers, features = defaultdict(list), defaultdict(list)
     observations = []
     for index, row in enumerate(rows, 1):
@@ -126,13 +133,17 @@ def measure_shard(args, rows, folder):
                          reference, lpips, args.device)["standard"]
         observations.append(dict(id=row["id"], group=row["group"],
                                  **{key: values[key] for key in FIELDS}))
-        buffers["truth"].append(np.asarray(truth))
+        if truth_features is None:
+            buffers["truth"].append(np.asarray(truth))
         buffers["prediction"].append(predicted)
         if index % 8 == 0 or index == len(rows):
             for role, batch in buffers.items():
                 features[role].append(extraction(inception, batch, args.device))
             buffers.clear()
-    return observations, {role: np.concatenate(parts) for role, parts in features.items()}
+    arrays = {role: np.concatenate(parts) for role, parts in features.items()}
+    if truth_features is not None:
+        arrays["truth"] = truth_features
+    return observations, arrays
 
 
 def evaluate_shard(args, rows, folder, checkpoint, device_index):
