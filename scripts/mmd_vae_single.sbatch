@@ -23,5 +23,5 @@ args=(--project "$project" --run "$run" --data "$data" --audit "$audit" --out "$
 "$python" -m tools.mmd_vae_single prepare "${args[@]}"
 for stage in cache-fit train cache-test test; do
     "$python" -m torch.distributed.run --standalone --nnodes=1 --nproc_per_node=2 \
-        -m tools.mmd_vae_single "$stage" "${args[@]}"
+        -m -- tools.mmd_vae_single "$stage" "${args[@]}"
 done
