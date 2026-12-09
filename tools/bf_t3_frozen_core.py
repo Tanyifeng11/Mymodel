@@ -4,6 +4,7 @@ import csv
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -224,7 +225,14 @@ def checkpoint_state(network, *, include_fusion_buffers=False):
     return state
 
 
-def train(arm, preflight=False, *, mmd_data=None):
+def continuation_factor(step, warmup, updates, minimum_ratio):
+    if step < warmup:
+        return (step + 1) / warmup
+    progress = min(1.0, (step - warmup) / (updates - warmup))
+    return minimum_ratio + (1 - minimum_ratio) * (1 + math.cos(math.pi * progress)) / 2
+
+
+def train(arm, preflight=False, *, mmd_data=None, resume_from=None):
     import torch
     from torch.utils.data import DataLoader,DistributedSampler
     from accelerate import Accelerator
@@ -244,8 +252,15 @@ def train(arm, preflight=False, *, mmd_data=None):
     torch.backends.cudnn.allow_tf32=False
     pipe,network = load_network(acc.device, fresh_fusion=mmd_data is not None)
     params = [p for p in network.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(params,lr=5e-5,betas=(.9,.999),eps=1e-8,weight_decay=.01)
-    lr = get_scheduler('cosine',optimizer=optimizer,num_warmup_steps=500,num_training_steps=config['updates'])
+    continuation = config.get('continuation')
+    peak_lr = continuation['peak_lr'] if continuation else 5e-5
+    optimizer = torch.optim.AdamW(params,lr=peak_lr,betas=(.9,.999),eps=1e-8,weight_decay=.01)
+    if continuation:
+        lr = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: continuation_factor(
+            step, continuation['warmup'], config['updates'] - continuation['start_step'],
+            continuation['minimum_lr'] / peak_lr))
+    else:
+        lr = get_scheduler('cosine',optimizer=optimizer,num_warmup_steps=500,num_training_steps=config['updates'])
     data_root = mmd_data or PROJECT.parent/'datasets/BF/training'
     dataset = JointTextureDataset(str(ROOT/'training_manifest.json'),pipe.tokenizer,str(data_root),
                                  width=384,height=512,texture_preprocess_mode='plain_resize',
@@ -271,15 +286,29 @@ def train(arm, preflight=False, *, mmd_data=None):
     stream = '0'*64
     step,start = 0,time.monotonic()
     resume = folder/'latest.pt'
-    if resume.exists() and not preflight:
-        state = torch.load(resume,map_location='cpu')
+    source = resume if resume.exists() else resume_from
+    if source is not None and not preflight:
+        state = torch.load(source,map_location='cpu')
         assert state['world']==world and state['initial_sha256']==initial_sha
+        step = state['step']
         network.load_trainable(state['network'])
         optimizer.load_state_dict(state['optimizer'])
-        lr.load_state_dict(state['scheduler'])
+        if source == resume:
+            lr.load_state_dict(state['scheduler'])
+        else:
+            assert continuation and step == continuation['start_step']
+            for group, initial_lr in zip(optimizer.param_groups, lr.get_last_lr()):
+                group.update(lr=initial_lr, initial_lr=peak_lr)
+        if continuation:
+            assert lr.last_epoch == step - continuation['start_step']
+            assert all(group['lr'] > 0 for group in optimizer.param_groups)
+            if acc.is_main_process:
+                print('MMD_DTRS_RESUMED', step, 'learning_rate', lr.get_last_lr()[0], flush=True)
         rng.set_state(state['rngs'][acc.process_index])
         stream=state['stream_hashes'][acc.process_index]
-        step = state['step']
+        del state
+    elif continuation:
+        raise ValueError('A complete DTRS continuation checkpoint is required.')
     network,optimizer = acc.prepare(network,optimizer)
     network.train()
     total = 3 if preflight else config['updates']
