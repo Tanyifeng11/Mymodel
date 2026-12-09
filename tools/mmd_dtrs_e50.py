@@ -1,4 +1,4 @@
-"""Continue the audited MMD DTRS run and compare both decoders at epoch 50."""
+"""Continue the audited MMD DTRS run and compare both decoders at the target epoch."""
 import argparse
 import os
 from pathlib import Path
@@ -22,7 +22,7 @@ from tools.mmd_dtrs_data import SIZE, audit_splits, frozen_write
 from tools.mmd_dtrs_train import ARM
 
 
-START, END, REFINER_STEP = 12760, 31900, 4000
+START_EPOCH, START, REFINER_STEP = 20, 12760, 4000
 METRICS = tuple(refiner.FOCUS)
 
 
@@ -43,7 +43,7 @@ def prepare(args, splits):
     complete = read(source_folder / "complete.json")
     old_qualification = read(old / "audit/preflight.json")
     saved_training = args.run / "data/train.json"
-    if (old_config["updates"] != START or old_config["updates_per_epoch"] * 50 != END
+    if (old_config["updates"] != START or old_config["updates_per_epoch"] * START_EPOCH != START
             or complete["updates"] != START or complete["world"] != refiner.WORLD
             or not old_qualification["passed"]
             or complete["initial_sha256"] != old_qualification["initialization_sha256"]
@@ -89,25 +89,25 @@ def prepare(args, splits):
             raise ValueError(f"Epoch 20 {split} standard score or features changed.")
         references[split] = dict(standard=sha(standard), refined=sha(refined), truth=sha(features))
     schedule = dict(start_step=START, warmup=500, peak_lr=1e-5, minimum_lr=1e-6)
-    config = dict(old_config, epochs=50, updates=END, continuation=schedule,
+    config = dict(old_config, epochs=args.epoch, updates=args.end_step, continuation=schedule,
                   resume_sha256=sha(args.resume_from), e20_sha256=complete["checkpoint_sha256"],
                   refiner_sha256=selection["checkpoint_sha256"],
                   refiner_protocol=selection["protocol"], baseline=references)
     frozen_write(core.ROOT / "training_manifest.json", read(saved_training))
     frozen_write(core.ROOT / "audit/preflight.json", old_qualification)
     frozen_write(core.ROOT / "protocol.json", config)
-    print("MMD_DTRS50_READY", START, END, "train", len(splits["train"]), flush=True)
+    print(f"MMD_DTRS{args.epoch}_READY", START, args.end_step, "train", len(splits["train"]), flush=True)
 
 
 def setup_evaluation(args):
     config = read(core.ROOT / "protocol.json")
     complete = read(args.checkpoint.parent / "complete.json")
-    if (complete["updates"] != END or complete["world"] != refiner.WORLD
+    if (complete["updates"] != args.end_step or complete["world"] != refiner.WORLD
             or sha(args.checkpoint) != complete["checkpoint_sha256"]
             or sha(args.refiner_file) != config["refiner_sha256"]):
-        raise ValueError("The epoch 50 generator or frozen refiner does not match its receipt.")
+        raise ValueError("The target generator or frozen refiner does not match its receipt.")
     protocol = args.out / "evaluation_protocol.json"
-    frozen_write(protocol, dict(epoch=50, checkpoint_sha256=complete["checkpoint_sha256"],
+    frozen_write(protocol, dict(epoch=args.epoch, checkpoint_sha256=complete["checkpoint_sha256"],
                                refiner_step=REFINER_STEP, refiner_sha256=config["refiner_sha256"],
                                continuation_sha256=sha(core.ROOT / "protocol.json"),
                                seed=42, ddim_steps=50, cfg=7.0, sketch_scale=0.6, b_enabled=False))
@@ -142,7 +142,7 @@ def capture(args, splits):
                     latent = latent[None]
                     if (latent.shape != refiner.LATENT_SHAPE or latent.dtype != torch.float16
                             or not torch.isfinite(latent).all() or len(pipe.scheduler.timesteps) != 50):
-                        raise ValueError(f"Invalid epoch 50 S0 output for {key}.")
+                        raise ValueError(f"Invalid epoch {args.epoch} S0 output for {key}.")
                     record = dict(id=key, split=split, seed=seed, protocol=args.contract,
                                   noise_sha256=noise, gen=latent.cpu())
                 if record["noise_sha256"] != old["noise_sha256"]:
@@ -150,7 +150,7 @@ def capture(args, splits):
                 if not path.is_file():
                     atomic_torch(path, record)
                 if index % 50 == 0 or index == len(rows):
-                    print("MMD_DTRS50_CACHE", split, args.local_rank, index, len(rows), flush=True)
+                    print(f"MMD_DTRS{args.epoch}_CACHE", split, args.local_rank, index, len(rows), flush=True)
     finally:
         network.adapter.unbind()
 
@@ -173,7 +173,7 @@ def qualify_decoders(args, splits, vae, model):
             expected = np.asarray(evaluator.open_rgb(evaluator.output_image(directory, key)))
             if not np.array_equal(pixels(output), expected):
                 raise ValueError(f"Archived epoch 20 {name} decoder does not replay for {key}.")
-    print("MMD_DTRS50_DECODE_QUALIFIED", args.local_rank, len(rows), flush=True)
+    print(f"MMD_DTRS{args.epoch}_DECODE_QUALIFIED", args.local_rank, len(rows), flush=True)
 
 
 @torch.inference_mode()
@@ -259,17 +259,17 @@ def evaluate(args, splits):
                 result = read(score_path)
                 if (result["ids"] != [row["id"] for row in rows]
                         or result["protocol"] != args.contract):
-                    raise ValueError(f"Epoch 50 {split}/{arm} does not match its protocol.")
-                scores[f"e50_{arm}"] = result["summary"]
+                    raise ValueError(f"Epoch {args.epoch} {split}/{arm} does not match its protocol.")
+                scores[f"e{args.epoch}_{arm}"] = result["summary"]
                 if args.local_rank == 0:
-                    print("MMD_DTRS50_SCORED", split, arm, len(rows),
+                    print(f"MMD_DTRS{args.epoch}_SCORED", split, arm, len(rows),
                           {k: result["summary"][k] for k in METRICS}, flush=True)
             comparisons[split] = dict(n=len(rows), scores={
                 name: {key: entry[key] for key in METRICS} for name, entry in scores.items()})
         if args.local_rank == 0:
-            write(args.out / "comparison.json", dict(epoch=50, refiner_step=REFINER_STEP,
+            write(args.out / "comparison.json", dict(epoch=args.epoch, refiner_step=REFINER_STEP,
                                                       protocol=args.contract, splits=comparisons))
-            print("MMD_DTRS50_COMPLETE", flush=True)
+            print(f"MMD_DTRS{args.epoch}_COMPLETE", flush=True)
     finally:
         dist.destroy_process_group()
 
@@ -280,14 +280,18 @@ def main():
                                           "setup-evaluation", "capture", "score"))
     for key in ("project", "run", "data", "audit"):
         parser.add_argument(f"--{key}", type=Path, required=True)
+    parser.add_argument("--epoch", type=int, default=50)
     args = parser.parse_args()
-    args.out = args.run / "epoch50"
+    if args.epoch <= START_EPOCH:
+        parser.error(f"--epoch must be greater than {START_EPOCH}")
+    args.end_step = (START // START_EPOCH) * args.epoch
+    args.out = args.run / f"epoch{args.epoch}"
     args.resume_from = args.run / "dtrs/training" / ARM / "latest.pt"
     args.refiner_file = args.run / "vae_single/training/step4000.pt"
     args.vae_dir = args.project / "models/stable-diffusion-v1-5/vae"
     core.ROOT, core.PROJECT = args.out / "dtrs", args.project
     core.E1 = args.run / "e1/checkpoint-final/joint_model.pt"
-    args.checkpoint = core.ROOT / "training" / ARM / f"step{END}.pt"
+    args.checkpoint = core.ROOT / "training" / ARM / f"step{args.end_step}.pt"
     if args.stage == "train":
         if int(os.environ.get("WORLD_SIZE", "0")) != refiner.WORLD:
             raise ValueError("Run DTRS continuation on the original two ranks.")
@@ -303,7 +307,7 @@ def main():
         prepare(args, splits)
         return
     if int(os.environ.get("WORLD_SIZE", "0")) != refiner.WORLD:
-        raise ValueError("Evaluate epoch 50 on two GPUs.")
+        raise ValueError("Evaluate the target epoch on two GPUs.")
     if args.stage != "qualify-decode":
         args.contract = sha(args.out / "evaluation_protocol.json")
     evaluate(args, splits)

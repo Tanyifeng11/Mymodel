@@ -12,17 +12,18 @@ project="$2"
 data="$3"
 audit="$4"
 run="$5"
+epoch="${6:-50}"
 python="$HOME/.conda/envs/Mymodel/bin/python"
 cd "$source_root"
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TOKENIZERS_PARALLELISM=false
 export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 export PYTHONPATH="$source_root:$source_root/tools:$source_root/utils:$project/output_eval/sd_bfm_fresh_20261113/dependencies:$source_root/vendor/pytorch_fid-0.3.0-py3-none-any.whl"
 
-mkdir -p "$run/epoch50"
-exec 9>"$run/epoch50/running.lock"
+mkdir -p "$run/epoch$epoch"
+exec 9>"$run/epoch$epoch/running.lock"
 flock -n 9
 [[ "$SLURM_GPUS_ON_NODE" == 2 ]]
-args=(--project "$project" --run "$run" --data "$data" --audit "$audit")
+args=(--project "$project" --run "$run" --data "$data" --audit "$audit" --epoch "$epoch")
 launch_dual() {
     "$python" -m torch.distributed.run --standalone --nnodes=1 --nproc_per_node=2 \
         -m -- tools.mmd_dtrs_e50 "$@" "${args[@]}"
