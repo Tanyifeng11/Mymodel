@@ -1,10 +1,14 @@
 """独立 Baseline 的路径约束和数据接口；不导入 Mymodel 模型模块。"""
 import hashlib
 import json
+import os
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CONFIG = json.loads((HERE / 'config.json').read_text(encoding='utf-8'))
+if os.environ.get('IMAG_DATASET') == 'MMDGarment':
+    CONFIG.update(run=str(Path.home() / 'IMAGGarment-Fabric-GAM-MMD/run_50_50'),
+                  dataset='MMDGarment', samples=6000, color_epochs=50, gam_epochs=50)
 ROOT = Path(CONFIG['run'])
 PROJECT = Path(CONFIG['project'])
 OLD = Path(CONFIG['comparison'])

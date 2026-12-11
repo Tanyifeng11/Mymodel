@@ -98,7 +98,7 @@ def build(device, rank, world, short=False):
 class CachedDataset:
     def __init__(self, short=False):
         cache_root = ROOT / 'cache' / 'preflight' if short else ROOT / 'cache'
-        assert read(cache_root / 'complete.json')['samples'] == (16 if short else 45384)
+        assert read(cache_root / 'complete.json')['samples'] == (16 if short else CONFIG.get('samples', 45384))
         self.arrays = {key: np.load(cache_root / (key + '.npy'), mmap_mode='r')
                        for key in ['target_mean', 'target_std', 'sketch_mean', 'sketch_std', 'text', 'fabric']}
         self.empty = torch.load(cache_root / 'empty_text.pt', map_location='cpu', weights_only=True)

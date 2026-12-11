@@ -25,18 +25,28 @@ def parameter_hash(parameters):
 def save(folder, model, optimizer, step, rng, rank, world, info):
     rng_state = rng.get_state().cpu()
     states = [None] * world
+    sharded = world > 1 and CONFIG.get('dataset') == 'MMDGarment'
     if world > 1:
         dist.all_gather_object(states, rng_state)
-        optimizer.consolidate_state_dict(to=0)
+        if sharded:
+            # 在各卡直接写入本地 Adam 状态，避免在一张 A30 上汇集整个 GAM 的动量。
+            shard = output(folder / ('adam_%d_rank%d.pt' % (step, rank)))
+            torch.save(optimizer.optim.state_dict(), shard.with_suffix('.tmp'))
+            shard.with_suffix('.tmp').replace(shard)
+            dist.barrier()
+        else:
+            optimizer.consolidate_state_dict(to=0)
     else:
         states = [rng_state]
     if rank == 0:
         values = model.save_parameters(info['stage'])
         snapshot = dict(stage=info['stage'], step=step, parameters=values, info=info)
         destination = output(folder / 'latest.pt')
-        torch.save(dict(snapshot, optimizer=optimizer.state_dict(), rng_states=states), destination.with_suffix('.tmp'))
+        torch.save(dict(snapshot, optimizer=None if sharded else optimizer.state_dict(), rng_states=states), destination.with_suffix('.tmp'))
         destination.with_suffix('.tmp').replace(destination)
-        torch.save(snapshot, output(folder / 'final.pt'))
+        final = output(folder / 'final.pt')
+        torch.save(snapshot, final.with_suffix('.tmp'))
+        final.with_suffix('.tmp').replace(final)
         write(folder / 'progress.json', dict(step=step, checkpoint_sha256=sha(folder / 'final.pt'), **info))
         # 用严格参数集加载验证检查点，禁止静默部分加载。
         recovered = torch.load(folder / 'final.pt', map_location='cpu', weights_only=True, mmap=True)
@@ -46,6 +56,10 @@ def save(folder, model, optimizer, step, rng, rank, world, info):
         del values, recovered
     if world > 1:
         dist.barrier()
+        if sharded:
+            for old in folder.glob('adam_*_rank%d.pt' % rank):
+                if old != shard:
+                    old.unlink()
 
 
 def train(stage, device, rank, world, short=False):
@@ -70,13 +84,14 @@ def train(stage, device, rank, world, short=False):
         optimizer = ZeroRedundancyOptimizer(list(parameters.values()), optimizer_class=torch.optim.AdamW,
                     lr=lr, betas=(0.9, 0.999), eps=1e-8, weight_decay=CONFIG['weight_decay'], fused=True)
         wrapped = DistributedDataParallel(model, device_ids=[device.index], broadcast_buffers=False,
-                                           find_unused_parameters=(stage == 'gam'))
+                                           find_unused_parameters=(stage == 'gam'),
+                                           gradient_as_bucket_view=True)
     else:
         optimizer = torch.optim.AdamW(parameters.values(), lr=lr, weight_decay=CONFIG['weight_decay'], fused=True)
         wrapped = model
     cached = CachedDataset(short=short)
     noise_scheduler = scheduler(stage)
-    count = 16 if short else 45384
+    count = 16 if short else CONFIG.get('samples', 45384)
     per_epoch = count // CONFIG['effective_batch']
     target_steps = 3 if short else per_epoch * CONFIG[stage + '_epochs']
     rng = torch.Generator(device=device).manual_seed(CONFIG['seed'] + 100003 * rank)
@@ -86,7 +101,11 @@ def train(stage, device, rank, world, short=False):
         state = torch.load(folder / 'latest.pt', map_location='cpu', weights_only=True)
         assert state['stage'] == stage and state['info']['world'] == world
         model.load_parameters(stage, state['parameters'])
-        optimizer.load_state_dict(state['optimizer'])
+        if world > 1 and state['optimizer'] is None:
+            shard = folder / ('adam_%d_rank%d.pt' % (state['step'], rank))
+            optimizer.optim.load_state_dict(torch.load(shard, map_location='cpu', weights_only=True))
+        else:
+            optimizer.load_state_dict(state['optimizer'])
         rng.set_state(state['rng_states'][rank])
         step = state['step']
         previous_seconds = state['info']['seconds']
