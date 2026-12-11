@@ -38,29 +38,35 @@ def refined_report(args, split):
 def prepare(args, splits):
     old = args.run / "dtrs"
     old_config = read(old / "protocol.json")
-    source_folder = old / "training" / ARM
-    source_step = source_folder / f"step{START}.pt"
+    original_complete = read(old / "training" / ARM / "complete.json")
+    source_folder = args.resume_from.parent
+    source_step = source_folder / f"step{args.start_step}.pt"
     complete = read(source_folder / "complete.json")
+    source_config = read(source_folder.parent.parent / "protocol.json")
     old_qualification = read(old / "audit/preflight.json")
     saved_training = args.run / "data/train.json"
     if (old_config["updates"] != START or old_config["updates_per_epoch"] * START_EPOCH != START
-            or complete["updates"] != START or complete["world"] != refiner.WORLD
+            or source_config["updates"] != args.start_step or source_config["epochs"] != args.resume_epoch
+            or any(source_config[key] != old_config[key] for key in
+                   ("seed", "updates_per_epoch", "e1_sha256", "training_sha256", "effective_batch",
+                    "interior_weight", "rest_weight"))
+            or complete["updates"] != args.start_step or complete["world"] != refiner.WORLD
             or not old_qualification["passed"]
             or complete["initial_sha256"] != old_qualification["initialization_sha256"]
             or sha(core.E1) != old_config["e1_sha256"]
             or sha(saved_training) != old_config["training_sha256"]
             or complete["checkpoint_sha256"] != sha(source_step)):
-        raise ValueError("Epoch 20 training artifacts do not match the original run.")
+        raise ValueError("Continuation artifacts do not match the original training run.")
     state = torch.load(args.resume_from, map_location="cpu", weights_only=True)
     model = torch.load(source_step, map_location="cpu", weights_only=True)
-    if (state["step"] != START or state["world"] != refiner.WORLD
+    if (state["step"] != args.start_step or state["world"] != refiner.WORLD
             or state["initial_sha256"] != complete["initial_sha256"]
             or state["stream_hashes"] != complete["stream_hashes"]
             or len(state["rngs"]) != refiner.WORLD or not state["optimizer"]["state"]
             or state["network"].keys() != model["network"].keys()
             or not all(torch.equal(state["network"][key], value)
                        for key, value in model["network"].items())):
-        raise ValueError("The full checkpoint and the epoch 20 export differ.")
+        raise ValueError("The full checkpoint and the source epoch export differ.")
     del model, state
     if sha(args.vae_dir / "diffusion_pytorch_model.safetensors") != VAE_WEIGHTS:
         raise ValueError("The standard VAE differs from the archived VAE.")
@@ -71,7 +77,7 @@ def prepare(args, splits):
             or selection["protocol"] != sha(old_vae_protocol)):
         raise ValueError("The archived MMD VAE refiner receipt does not match.")
     old_decode = read(old_vae_protocol)
-    if (old_decode["generator_sha256"] != complete["checkpoint_sha256"]
+    if (old_decode["generator_sha256"] != original_complete["checkpoint_sha256"]
             or old_decode["vae_sha256"] != VAE_WEIGHTS
             or (old_decode["seed"], old_decode["ddim_steps"], old_decode["cfg"],
                 old_decode["sketch_scale"], old_decode["decoder"]) != (42, 50, 7.0, 0.6, "single_raw")):
@@ -88,15 +94,22 @@ def prepare(args, splits):
                 or sha(features) != old_decode["baseline"][split]["features"]):
             raise ValueError(f"Epoch 20 {split} standard score or features changed.")
         references[split] = dict(standard=sha(standard), refined=sha(refined), truth=sha(features))
-    schedule = dict(start_step=START, warmup=500, peak_lr=1e-5, minimum_lr=1e-6)
+    schedule = dict(start_step=args.start_step, warmup=500, peak_lr=1e-5, minimum_lr=1e-6)
+    if args.resume_epoch != START_EPOCH:
+        schedule.update(start_lr=1e-6, peak_lr=5e-6)
     config = dict(old_config, epochs=args.epoch, updates=args.end_step, continuation=schedule,
-                  resume_sha256=sha(args.resume_from), e20_sha256=complete["checkpoint_sha256"],
+                  resume_sha256=sha(args.resume_from),
+                  e20_sha256=original_complete["checkpoint_sha256"],
                   refiner_sha256=selection["checkpoint_sha256"],
                   refiner_protocol=selection["protocol"], baseline=references)
+    if args.resume_epoch != START_EPOCH:
+        config["resume_epoch"] = args.resume_epoch
+        config["resume_generator_sha256"] = complete["checkpoint_sha256"]
     frozen_write(core.ROOT / "training_manifest.json", read(saved_training))
     frozen_write(core.ROOT / "audit/preflight.json", old_qualification)
     frozen_write(core.ROOT / "protocol.json", config)
-    print(f"MMD_DTRS{args.epoch}_READY", START, args.end_step, "train", len(splits["train"]), flush=True)
+    print(f"MMD_DTRS{args.epoch}_READY", args.start_step, args.end_step,
+          "train", len(splits["train"]), flush=True)
 
 
 def setup_evaluation(args):
@@ -114,17 +127,26 @@ def setup_evaluation(args):
     args.contract = sha(protocol)
 
 
+def archived_cache(args):
+    old = args.run / "vae_single"
+    return SimpleNamespace(out=old, contract=sha(old / "protocol.json"))
+
+
 @torch.inference_mode()
-def capture(args, splits):
+def capture(args, splits, names):
     pipe, network = evaluator.load_evaluation_network(args, args.checkpoint)
+    archive = archived_cache(args)
     try:
-        for split in refiner.BASE_SCORES:
+        for split in names:
             rows = splits[split][args.local_rank::refiner.WORLD]
             for index, row in enumerate(rows, 1):
                 key = row["id"]
                 path = refiner.cache_path(args, split, key)
                 seed = evaluator.sample_seed(key)
-                old = read(base_report(args, split).parent / "receipts" / f"{key}.json")
+                if split == "train":
+                    old = refiner.get_cached(archive, split, row)
+                else:
+                    old = read(base_report(args, split).parent / "receipts" / f"{key}.json")
                 if old["seed"] != seed:
                     raise ValueError(f"Archived seed changed for {key}.")
                 if path.is_file():
@@ -145,6 +167,8 @@ def capture(args, splits):
                         raise ValueError(f"Invalid epoch {args.epoch} S0 output for {key}.")
                     record = dict(id=key, split=split, seed=seed, protocol=args.contract,
                                   noise_sha256=noise, gen=latent.cpu())
+                    if split == "train":
+                        record["gen_std"] = standard_decode(pipe.vae, latent).half().cpu()
                 if record["noise_sha256"] != old["noise_sha256"]:
                     raise ValueError(f"Initial noise differs from epoch 20 for {key}.")
                 if not path.is_file():
@@ -218,11 +242,18 @@ def evaluate(args, splits):
     args.local_rank = int(os.environ["LOCAL_RANK"])
     args.device = f"cuda:{args.local_rank}"
     torch.cuda.set_device(args.local_rank)
-    if args.stage == "capture":
-        capture(args, splits)
+    capture_splits = {"capture": tuple(refiner.BASE_SCORES), "capture-fit": ("train", "select"),
+                      "capture-test": ("heldout",)}
+    if args.stage in capture_splits:
+        if args.stage == "capture-test":
+            selected_refiner(args)
+        capture(args, splits, capture_splits[args.stage])
         return
     refiner.RefinementBlock.forward = torch.backends.cudnn.flags(enabled=False)(refiner.RefinementBlock.forward)
     vae = load_vae(args.vae_dir, args.device, torch.float16)
+    if args.stage in ("train-refiner", "test-refiner"):
+        refine(args, splits, vae)
+        return
     model = refiner.SinglePassRefiner().to(args.device).eval().requires_grad_(False)
     checkpoint = torch.load(args.refiner_file, map_location="cpu", weights_only=True)
     if checkpoint["step"] != REFINER_STEP:
@@ -235,7 +266,9 @@ def evaluate(args, splits):
     dist.init_process_group("nccl")
     comparisons = {}
     try:
-        for split in refiner.BASE_SCORES:
+        names = {"score-select": ("select",), "score-heldout": ("heldout",)}.get(
+            args.stage, tuple(refiner.BASE_SCORES))
+        for split in names:
             rows = splits[split]
             part = rows[args.local_rank::refiner.WORLD]
             standard_path = base_report(args, split)
@@ -266,7 +299,7 @@ def evaluate(args, splits):
                           {k: result["summary"][k] for k in METRICS}, flush=True)
             comparisons[split] = dict(n=len(rows), scores={
                 name: {key: entry[key] for key in METRICS} for name, entry in scores.items()})
-        if args.local_rank == 0:
+        if args.local_rank == 0 and args.stage == "score":
             write(args.out / "comparison.json", dict(epoch=args.epoch, refiner_step=REFINER_STEP,
                                                       protocol=args.contract, splits=comparisons))
             print(f"MMD_DTRS{args.epoch}_COMPLETE", flush=True)
@@ -274,19 +307,96 @@ def evaluate(args, splits):
         dist.destroy_process_group()
 
 
+def selected_refiner(args):
+    folder = args.out / "vae_single"
+    selected = read(folder / "selected.json")
+    if (selected["protocol"] != sha(folder / "protocol.json")
+            or selected["checkpoint_sha256"] != sha(selected["checkpoint"])):
+        raise ValueError("New refiner checkpoint does not match its receipt.")
+    return selected
+
+
+def refine(args, splits, vae):
+    ctx = SimpleNamespace(**vars(args))
+    ctx.out = args.out / "vae_single"
+    ctx.standard_root = args.out / "evaluation"
+    ctx.cache_root, ctx.cache_contract = args.out / "cache", args.contract
+    ctx.real_cache = archived_cache(args)
+    protocol = ctx.out / "protocol.json"
+    if args.stage == "train-refiner":
+        select_standard = ctx.standard_root / "select" / "standard" / "scores.json"
+        configuration = dict(generator=args.contract, real_cache=ctx.real_cache.contract,
+                             refiner_source=sha(Path(refiner.__file__)),
+                             steps=refiner.STEPS, interval=refiner.CHECKPOINT_EVERY,
+                             standard_select=sha(select_standard), effective_batch=4,
+                             source_ratio="2 real, 2 generated", decoder="single_raw",
+                             losses={key: value for key, value in refiner.WEIGHTS.items() if key != "color"})
+        if args.local_rank == 0:
+            frozen_write(protocol, configuration)
+    assets = refiner.get_score_assets(args)
+    dist.init_process_group("nccl")
+    try:
+        ctx.contract = sha(protocol)
+        if args.stage == "train-refiner":
+            if (ctx.out / "selected.json").is_file():
+                selected_refiner(args)
+            else:
+                refiner.train(ctx, splits, vae, assets)
+        else:
+            refiner.test(ctx, splits, vae, assets)
+    finally:
+        dist.destroy_process_group()
+
+
+def summarize_refiner(args, splits):
+    selected = selected_refiner(args)
+    previous = read(args.resume_from.parents[3] / "comparison.json")
+    if previous["epoch"] != args.resume_epoch or previous["refiner_step"] != REFINER_STEP:
+        raise ValueError("The source epoch evaluation report does not match the continuation.")
+    report = {}
+    for split, name in refiner.BASE_SCORES.items():
+        rows = splits[split]
+        root = args.out / "evaluation" / split
+        standard, old = (read(root / arm / "scores.json") for arm in ("standard", "refined"))
+        new = read(args.out / "vae_single/evaluation" / f"step{selected['step']:04d}" /
+                   split / "scores.json")
+        source_scores = previous["splits"][split]["scores"]
+        if (not all(score["ids"] == [row["id"] for row in rows] for score in (standard, old, new))
+                or standard["protocol"] != args.contract or old["protocol"] != args.contract
+                or new["protocol"] != selected["protocol"] or new["standard"] != standard["summary"]
+                or previous["splits"][split]["n"] != len(rows)):
+            raise ValueError(f"Evaluation record mismatch for {name}.")
+        report[split] = dict(n=len(rows), scores={
+            f"e{args.resume_epoch}_standard": source_scores[f"e{args.resume_epoch}_standard"],
+            f"e{args.resume_epoch}_refined": source_scores[f"e{args.resume_epoch}_refined"],
+            f"e{args.epoch}_standard": {key: standard["summary"][key] for key in METRICS},
+            f"e{args.epoch}_old_refined": {key: old["summary"][key] for key in METRICS},
+            f"e{args.epoch}_new_refined": {key: new["refiner"][key] for key in METRICS},
+        })
+    write(args.out / "comparison.json", dict(epoch=args.epoch, previous_epoch=args.resume_epoch,
+                                             new_refiner_step=selected["step"], old_refiner_step=REFINER_STEP,
+                                             protocol=args.contract, splits=report))
+    print(f"MMD_DTRS{args.epoch}_COMPLETE", "new refiner", selected["step"], flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("prepare", "qualify-decode", "train",
-                                          "setup-evaluation", "capture", "score"))
+    parser.add_argument("stage", choices=("prepare", "qualify-decode", "train", "setup-evaluation",
+                                          "capture", "score", "capture-fit", "score-select",
+                                          "train-refiner", "capture-test", "score-heldout",
+                                          "test-refiner", "summarize-refiner"))
     for key in ("project", "run", "data", "audit"):
         parser.add_argument(f"--{key}", type=Path, required=True)
     parser.add_argument("--epoch", type=int, default=50)
+    parser.add_argument("--resume-epoch", type=int, default=START_EPOCH)
     args = parser.parse_args()
-    if args.epoch <= START_EPOCH:
-        parser.error(f"--epoch must be greater than {START_EPOCH}")
+    if not START_EPOCH <= args.resume_epoch < args.epoch:
+        parser.error("--epoch must be greater than --resume-epoch, which must be at least 20")
     args.end_step = (START // START_EPOCH) * args.epoch
+    args.start_step = (START // START_EPOCH) * args.resume_epoch
     args.out = args.run / f"epoch{args.epoch}"
-    args.resume_from = args.run / "dtrs/training" / ARM / "latest.pt"
+    source = args.run if args.resume_epoch == START_EPOCH else args.run / f"epoch{args.resume_epoch}"
+    args.resume_from = source / "dtrs/training" / ARM / "latest.pt"
     args.refiner_file = args.run / "vae_single/training/step4000.pt"
     args.vae_dir = args.project / "models/stable-diffusion-v1-5/vae"
     core.ROOT, core.PROJECT = args.out / "dtrs", args.project
@@ -305,6 +415,10 @@ def main():
     splits = audit_splits(args.audit)
     if args.stage == "prepare":
         prepare(args, splits)
+        return
+    if args.stage == "summarize-refiner":
+        args.contract = sha(args.out / "evaluation_protocol.json")
+        summarize_refiner(args, splits)
         return
     if int(os.environ.get("WORLD_SIZE", "0")) != refiner.WORLD:
         raise ValueError("Evaluate the target epoch on two GPUs.")

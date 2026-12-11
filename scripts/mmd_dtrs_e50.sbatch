@@ -13,6 +13,8 @@ data="$3"
 audit="$4"
 run="$5"
 epoch="${6:-50}"
+resume_epoch="${7:-20}"
+mode="${8:-compare}"
 python="$HOME/.conda/envs/Mymodel/bin/python"
 cd "$source_root"
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TOKENIZERS_PARALLELISM=false
@@ -23,7 +25,8 @@ mkdir -p "$run/epoch$epoch"
 exec 9>"$run/epoch$epoch/running.lock"
 flock -n 9
 [[ "$SLURM_GPUS_ON_NODE" == 2 ]]
-args=(--project "$project" --run "$run" --data "$data" --audit "$audit" --epoch "$epoch")
+args=(--project "$project" --run "$run" --data "$data" --audit "$audit" --epoch "$epoch"
+      --resume-epoch "$resume_epoch")
 launch_dual() {
     "$python" -m torch.distributed.run --standalone --nnodes=1 --nproc_per_node=2 \
         -m -- tools.mmd_dtrs_e50 "$@" "${args[@]}"
@@ -32,5 +35,15 @@ launch_dual() {
 launch_dual qualify-decode
 launch_dual train
 "$python" -m tools.mmd_dtrs_e50 setup-evaluation "${args[@]}"
-launch_dual capture
-launch_dual score
+if [[ "$mode" == retrain-refiner ]]; then
+    launch_dual capture-fit
+    launch_dual score-select
+    launch_dual train-refiner
+    launch_dual capture-test
+    launch_dual score-heldout
+    launch_dual test-refiner
+    "$python" -m tools.mmd_dtrs_e50 summarize-refiner "${args[@]}"
+else
+    launch_dual capture
+    launch_dual score
+fi

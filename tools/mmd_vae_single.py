@@ -82,14 +82,15 @@ def prepare(args, splits, selection):
 
 
 def cache_path(args, split, key):
-    return args.out / "cache" / split / f"{key}.pt"
+    root = getattr(args, "cache_root", args.out / "cache")
+    return root / split / f"{key}.pt"
 
 
 def get_cached(args, split, row):
     key = row["id"]
     record = torch.load(cache_path(args, split, key), map_location="cpu", weights_only=True)
     if (record["id"], record["protocol"], record["split"], record["seed"]) != (
-        key, args.contract, split, evaluator.sample_seed(key)
+        key, getattr(args, "cache_contract", args.contract), split, evaluator.sample_seed(key)
     ) or record["gen"].shape != LATENT_SHAPE or record["gen"].dtype != torch.float16:
         raise ValueError(f"Invalid {split} latent cache for {key}.")
     return record
@@ -182,8 +183,10 @@ def capture(args, splits, stage):
 
 
 def training_example(args, row, source):
-    record = get_cached(args, "train", row)
-    target = record["target"].permute(2, 0, 1)[None].to(args.device).float() / 255
+    archived = getattr(args, "real_cache", None)
+    original = get_cached(archived or args, "train", row)
+    record = get_cached(args, "train", row) if archived and source == "gen" else original
+    target = original["target"].permute(2, 0, 1)[None].to(args.device).float() / 255
     return Example(record[source].to(args.device), record[f"{source}_std"].to(args.device).float(),
                    None, gate(args, "train", row["id"]), target)
 
@@ -250,17 +253,23 @@ def render_refiner(args, split, rows, vae, model, directory, step):
 
 def score_checkpoint(args, split, rows, vae, model, step, assets):
     name = BASE_SCORES[split]
-    baseline_dir = base_directory(args, split)
+    standard_root = getattr(args, "standard_root", None)
+    if standard_root is None:
+        baseline_dir = base_directory(args, split)
+        report, archived_features = baseline_dir / f"{name}.json", baseline_dir / f"{name}_inception.npz"
+    else:
+        baseline_dir = standard_root / split / "standard"
+        report, archived_features = baseline_dir / "scores.json", baseline_dir / "inception.npz"
     directory = args.out / "evaluation" / f"step{step:04d}" / split
     directory.joinpath("images").mkdir(parents=True, exist_ok=True)
     directory.joinpath("receipts").mkdir(exist_ok=True)
-    baseline = read(baseline_dir / f"{name}.json")
+    baseline = read(report)
     expected = [row["id"] for row in rows]
     if baseline["ids"] != expected:
         raise ValueError(f"Baseline IDs do not align for {split}.")
     part = rows[args.local_rank::WORLD]
     render_refiner(args, split, part, vae, model.eval(), directory, step)
-    with np.load(baseline_dir / f"{name}_inception.npz", allow_pickle=False) as baseline_features:
+    with np.load(archived_features, allow_pickle=False) as baseline_features:
         truth = baseline_features["truth"][args.local_rank::WORLD]
     measured = evaluator.measure_shard(args, part, directory, truth_features=truth,
                                       lpips=assets[0], inception=assets[1])

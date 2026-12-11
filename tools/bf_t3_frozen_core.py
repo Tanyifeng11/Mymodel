@@ -225,9 +225,9 @@ def checkpoint_state(network, *, include_fusion_buffers=False):
     return state
 
 
-def continuation_factor(step, warmup, updates, minimum_ratio):
+def continuation_factor(step, warmup, updates, minimum_ratio, start_ratio=0):
     if step < warmup:
-        return (step + 1) / warmup
+        return start_ratio + (1 - start_ratio) * (step + 1) / warmup
     progress = min(1.0, (step - warmup) / (updates - warmup))
     return minimum_ratio + (1 - minimum_ratio) * (1 + math.cos(math.pi * progress)) / 2
 
@@ -258,7 +258,7 @@ def train(arm, preflight=False, *, mmd_data=None, resume_from=None):
     if continuation:
         lr = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: continuation_factor(
             step, continuation['warmup'], config['updates'] - continuation['start_step'],
-            continuation['minimum_lr'] / peak_lr))
+            continuation['minimum_lr'] / peak_lr, continuation.get('start_lr', 0) / peak_lr))
     else:
         lr = get_scheduler('cosine',optimizer=optimizer,num_warmup_steps=500,num_training_steps=config['updates'])
     data_root = mmd_data or PROJECT.parent/'datasets/BF/training'
