@@ -1,5 +1,6 @@
 """Score official and target-disjoint MMD panels with the same algorithms as ControlNet + IP-Adapter."""
 import csv
+import json
 import math
 from pathlib import Path
 from types import SimpleNamespace
@@ -50,8 +51,6 @@ def summarize(rows, generated, real, device):
 
 @torch.inference_mode()
 def score(device="cuda"):
-    import clip
-    from .score_band_mae import score_product
     receipts = verified_weights()
     source = read(OUTPUT / "test.json")
     protocol = dict(weights=receipts, training_protocol_sha256=sha(OUT / "protocol.json"),
@@ -59,11 +58,6 @@ def score(device="cuda"):
                     steps=50, cfg=7.0, sketch_scale=0.6, ipa_scale=1.0, lem=False)
     write(OUT / "render_protocol.json", protocol)
     overlapping = set(read(OUTPUT/"splits.json")["test_targets_also_in_train"])
-    masks_file = HERE/"garment_mask_utils.py"
-    masks = shared.load_masks(masks_file)
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    torch.backends.cudnn.benchmark = False
     inputs = []
     conditions = read(OUT / "datasets/generation.json")
     if len(source) != 1059 or len(conditions) != len(source):
@@ -79,6 +73,22 @@ def score(device="cuda"):
         inputs.append(dict(product_id=row["id"], category="MMDGarment", gen_path=str(path),
                            photo_path=str(ROOT/row["cloth"]), sketch_path=str(ROOT/row["sketch"]),
                            swatch_path=str(ROOT/row["texture"]), digest=digest))
+    return score_records(source, inputs, overlapping, output=OUT, model=NAME,
+                         render_protocol=OUT/"render_protocol.json",
+                         training={"color_epochs": 50, "gam_epochs": 50}, device=device)
+
+
+@torch.inference_mode()
+def score_records(source, inputs, overlapping, *, output, model, render_protocol, training, device="cuda"):
+    """对已校验的同一批生成图计算全量与无相同训练目标图两组指标。"""
+    import clip
+    from .score_band_mae import score_product
+
+    masks_file = HERE/"garment_mask_utils.py"
+    masks = shared.load_masks(masks_file)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cudnn.benchmark = False
     torch_home = Path.home() / "MAGDiff/models/torch"
     inception, lpips, hashes = shared.offline_models(SimpleNamespace(torch_home=torch_home,device=device))
     clip_path = Path.home()/".cache/clip/ViT-B-32.pt"
@@ -121,8 +131,8 @@ def score(device="cuda"):
     if len(keep) != 820:
         raise ValueError("Target-disjoint count differs from 820")
     panels["no_identical_train_target"] = summarize([per_image[i] for i in keep],a[keep],b[keep],device)
-    scores = OUT/"scores"
-    scores.mkdir(exist_ok=True)
+    scores = output/"scores"
+    scores.mkdir(parents=True, exist_ok=True)
     def table(name, rows):
         path = scores/name
         tmp = path.with_suffix(".tmp")
@@ -134,16 +144,20 @@ def score(device="cuda"):
     table("per_image.csv",per_image)
     table("summary.csv",[{"dataset":"MMDGarment","split":"test","cohort":k,"epochs":100,"n":v["n"],**v["metrics"]}
                          for k,v in panels.items()])
-    summary = dict(model=NAME, color_epochs=50, gam_epochs=50,dataset="MMDGarment",split="test",epochs=100,
+    summary = dict(model=model, dataset="MMDGarment",split="test",epochs=100, **training,
                    **panels["all_official"],cohorts=panels,cs_reference="MMD official per-item English caption",
                    test_target_duplicates_in_official_train=len(overlapping),
                    cs_model="OpenAI CLIP ViT-B/32, cosine x100, unclipped, 77-token limit",
                    evaluator_sha256=sha(__file__),shared_scorer_sha256=sha(shared.__file__),
                    band_scorer_sha256=sha(HERE/"score_band_mae.py"),masks_sha256=sha(masks_file),
-                   eval_weights={**hashes,"ViT-B-32.pt":CLIP_SHA},render_protocol_sha256=sha(OUT/"render_protocol.json"),
+                   eval_weights={**hashes,"ViT-B-32.pt":CLIP_SHA},render_protocol_sha256=sha(render_protocol),
                    files_sha256={f:sha(scores/f) for f in ("summary.csv","per_image.csv")})
-    write(scores/"summary.json",summary)
+    publish_summary = scores/"summary.json"
+    temp_summary = publish_summary.with_suffix(".tmp")
+    temp_summary.write_text(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False)+"\n", encoding="utf-8")
+    temp_summary.replace(publish_summary)
     print(panels,flush=True)
+    return summary
 
 
 if __name__ == "__main__":

@@ -14,15 +14,15 @@ from .score_band_mae import score_product
 from pytorch_fid.fid_score import calculate_frechet_distance
 
 
-def check():
+def check(manifests=ROOT/"manifests", data=DATA):
     if torch.cuda.device_count() != 2:
         raise RuntimeError("Formal training needs two visible GPUs")
     device = "cuda:0"
-    row = read(ROOT / "manifests/test.json")[0]
-    sample = DATA / row["cloth"]
+    row = read(manifests / "test.json")[0]
+    sample = data / row["cloth"]
     key = ("MMDGarment", row["id"])
-    pair = dict(photo_path=str(sample), sketch_path=str(DATA / row["sketch"]),
-                gen_path=str(sample), swatch_path=str(DATA / row["texture"]), category=key[0], product_id=key[1])
+    pair = dict(photo_path=str(sample), sketch_path=str(data / row["sketch"]),
+                gen_path=str(sample), swatch_path=str(data / row["texture"]), category=key[0], product_id=key[1])
     maskfile = HERE / "garment_mask_utils.py"
     masks = shared.load_masks(maskfile)
     _, image, gt = shared.ArchivedPairs([pair], maskfile)[0]
