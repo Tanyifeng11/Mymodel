@@ -41,36 +41,50 @@ dual() {
         -m -- tools.mmd_dtrs_joint "$1" "${args[@]}"
 }
 
+train_and_render() {
+    [[ "$SLURM_GPUS_ON_NODE" == 2 ]]
+    status validating-inputs
+    run prepare
+    status checking-joint-parameter-updates
+    dual qualify
+    status training-100-epochs
+    dual train
+    run prepare-renders
+    status generating-official-1059
+    dual render
+}
+
+score_and_package() {
+    status scoring-1059-and-820
+    run score
+    status packaging-results
+    local archive=MMD_DTRS_Joint_e100_results.tar.gz
+    (
+        cd "$out"
+        tar -czf "$archive.tmp" scores protocol.json render_protocol.json splits.json \
+            audit/preflight.json training/BF-SD-T3/complete.json
+        mv "$archive.tmp" "$archive"
+        sha256sum "$archive" > results.sha256.tmp
+        mv results.sha256.tmp results.sha256
+        sha256sum -c results.sha256
+    )
+    status complete
+}
+
 case "$mode" in
+    all)
+        train_and_render
+        visible_gpus="${CUDA_VISIBLE_DEVICES:-0}"
+        export CUDA_VISIBLE_DEVICES="${visible_gpus%%,*}"
+        score_and_package
+        ;;
     train)
-        [[ "$SLURM_GPUS_ON_NODE" == 2 ]]
-        status validating-inputs
-        run prepare
-        status checking-joint-parameter-updates
-        dual qualify
-        status training-100-epochs
-        dual train
-        run prepare-renders
-        status generating-official-1059
-        dual render
+        train_and_render
         status generated-waiting-for-score
         ;;
     score)
         [[ "$SLURM_GPUS_ON_NODE" == 1 ]]
-        status scoring-1059-and-820
-        run score
-        status packaging-results
-        archive=MMD_DTRS_Joint_e100_results.tar.gz
-        (
-            cd "$out"
-            tar -czf "$archive.tmp" scores protocol.json render_protocol.json splits.json \
-                audit/preflight.json training/BF-SD-T3/complete.json
-            mv "$archive.tmp" "$archive"
-            sha256sum "$archive" > results.sha256.tmp
-            mv results.sha256.tmp results.sha256
-            sha256sum -c results.sha256
-        )
-        status complete
+        score_and_package
         ;;
     *)
         printf 'Unknown MMD DTRS stage: %s\n' "$mode" >&2
