@@ -130,7 +130,7 @@ def prepare():
     print('PREPARED',len(train),len(cases),flush=True)
 
 
-def load_network(device, checkpoint=None, *, fresh_fusion=False):
+def load_network(device, checkpoint=None, *, fresh_fusion=False, train_unet=False):
     import torch
     from types import SimpleNamespace
     from models.bf_sd_skip import BFSkipFusion, BFSDNetwork
@@ -153,9 +153,13 @@ def load_network(device, checkpoint=None, *, fresh_fusion=False):
     pipe.set_texture_token_enabled(False)
     pipe.image_encoder.cpu()
     pipe.bf_texture_conditioner.cpu()
+    if train_unet:
+        pipe.unet.requires_grad_(True)
     for name,processor in pipe.unet.attn_processors.items():
         if not isinstance(processor,IPAttnProcessor2_0):
             for p in processor.parameters(): p.requires_grad_(True)
+        elif train_unet:
+            processor.requires_grad_(False)
     torch.manual_seed(42)
     adapter = BFSkipFusion().to(device)
     if not fresh_fusion:
@@ -232,6 +236,24 @@ def continuation_factor(step, warmup, updates, minimum_ratio, start_ratio=0):
     return minimum_ratio + (1 - minimum_ratio) * (1 + math.cos(math.pi * progress)) / 2
 
 
+def joint_parameter_groups(network):
+    groups = {key: [] for key in ('unet', 'bfm', 'projections', 'gam')}
+    for name, parameter in network.named_parameters():
+        if not parameter.requires_grad:
+            continue
+        if name.startswith('adapter.fusion.'):
+            groups['bfm'].append(parameter)
+        elif name.startswith('adapter.projections.'):
+            groups['projections'].append(parameter)
+        elif '.processor.' in name:
+            groups['gam'].append(parameter)
+        else:
+            groups['unet'].append(parameter)
+    if not all(groups.values()):
+        raise ValueError('The joint setup must train all four parameter groups.')
+    return groups
+
+
 def train(arm, preflight=False, *, mmd_data=None, resume_from=None):
     import torch
     from torch.utils.data import DataLoader,DistributedSampler
@@ -250,11 +272,21 @@ def train(arm, preflight=False, *, mmd_data=None, resume_from=None):
     torch.cuda.set_device(acc.local_process_index)
     torch.backends.cuda.matmul.allow_tf32=False
     torch.backends.cudnn.allow_tf32=False
-    pipe,network = load_network(acc.device, fresh_fusion=mmd_data is not None)
+    joint = config.get('joint_training')
+    pipe,network = load_network(acc.device, fresh_fusion=mmd_data is not None, train_unet=bool(joint))
     params = [p for p in network.parameters() if p.requires_grad]
     continuation = config.get('continuation')
     peak_lr = continuation['peak_lr'] if continuation else 5e-5
-    optimizer = torch.optim.AdamW(params,lr=peak_lr,betas=(.9,.999),eps=1e-8,weight_decay=.01)
+    if joint:
+        import bitsandbytes as bnb
+        pipe.unet.enable_gradient_checkpointing()
+        groups = joint_parameter_groups(network)
+        optimizer = bnb.optim.AdamW8bit([
+            dict(params=groups['unet'], lr=joint['unet_lr']),
+            dict(params=groups['bfm'] + groups['projections'] + groups['gam'], lr=joint['condition_lr']),
+        ], betas=(.9,.999), eps=1e-8, weight_decay=.01)
+    else:
+        optimizer = torch.optim.AdamW(params,lr=peak_lr,betas=(.9,.999),eps=1e-8,weight_decay=.01)
     if continuation:
         lr = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: continuation_factor(
             step, continuation['warmup'], config['updates'] - continuation['start_step'],
@@ -286,10 +318,13 @@ def train(arm, preflight=False, *, mmd_data=None, resume_from=None):
     stream = '0'*64
     step,start = 0,time.monotonic()
     resume = folder/'latest.pt'
+    protocol_sha = sha(ROOT/'protocol.json') if joint else None
     source = resume if resume.exists() else resume_from
     if source is not None and not preflight:
         state = torch.load(source,map_location='cpu')
         assert state['world']==world and state['initial_sha256']==initial_sha
+        if joint and state.get('protocol_sha256') != protocol_sha:
+            raise ValueError('The joint checkpoint belongs to a different training protocol.')
         step = state['step']
         network.load_trainable(state['network'])
         optimizer.load_state_dict(state['optimizer'])
@@ -309,6 +344,8 @@ def train(arm, preflight=False, *, mmd_data=None, resume_from=None):
         del state
     elif continuation:
         raise ValueError('A complete DTRS continuation checkpoint is required.')
+    elif joint and not preflight and read(ROOT/'audit/preflight.json')['initialization_sha256'] != initial_sha:
+        raise ValueError('Joint training initialization changed after the preflight.')
     network,optimizer = acc.prepare(network,optimizer)
     network.train()
     total = 3 if preflight else config['updates']
@@ -326,11 +363,21 @@ def train(arm, preflight=False, *, mmd_data=None, resume_from=None):
             current = checkpoint_state(acc.unwrap_model(network), include_fusion_buffers=mmd_data is not None)
             value = dict(network=current,optimizer=optimizer.state_dict(),
                          scheduler=lr.state_dict(),rngs=states,stream_hashes=chains,step=step,world=world,initial_sha256=initial_sha)
+            if joint:
+                value['protocol_sha256'] = protocol_sha
             tmp=folder/'latest.tmp'
             torch.save(value,tmp);tmp.replace(resume)
-            if final or step%updates_per_epoch==0:
-                torch.save(dict(network=value['network'],step=step,initial_sha256=initial_sha),folder/('step%05d.pt'%step))
+            if final or (not joint and step%updates_per_epoch==0):
+                exported = dict(network=value['network'],step=step,initial_sha256=initial_sha)
+                if joint:
+                    exported['protocol_sha256'] = protocol_sha
+                target = folder/('step%05d.pt'%step)
+                torch.save(exported, target.with_suffix('.tmp'))
+                target.with_suffix('.tmp').replace(target)
     logs=[]
+    if joint and preflight:
+        probes = {name: group[0] for name, group in groups.items()}
+        before = {name: param.detach().clone() for name, param in probes.items()}
     while step<total:
         sampler.set_epoch(epoch)
         for micro,batch in enumerate(loader):
@@ -342,7 +389,7 @@ def train(arm, preflight=False, *, mmd_data=None, resume_from=None):
                 aux=.1*raw['body']+.03816244801608925*raw['rest']
                 loss=raw['base']+(aux if arm=='BF-SD-T3' else 0)
                 assert torch.isfinite(loss).item(),token
-                if preflight and step==2 and micro%accumulation==0:
+                if preflight and not joint and step==2 and micro%accumulation==0:
                     assert acc.unwrap_model(network).adapter.injection_counts==[3,2,2,3]
                     probe=acc.unwrap_model(network).adapter.projections[0].weight
                     gradients={k:float(torch.autograd.grad(raw[k],probe,retain_graph=True)[0].float().norm()) for k in ['body','rest']}
@@ -353,6 +400,10 @@ def train(arm, preflight=False, *, mmd_data=None, resume_from=None):
                     if acc.is_main_process: write(ROOT/'audit/auxiliary_gradients.json',gradients)
                 acc.backward(loss)
                 if acc.sync_gradients:
+                    if joint and preflight and step == total - 1:
+                        assert acc.unwrap_model(network).adapter.injection_counts == [3, 2, 2, 3]
+                        gradients = {name: float(param.grad.detach().float().norm()) for name, param in probes.items()}
+                        assert all(math.isfinite(v) and v > 0 for v in gradients.values()), gradients
                     grad=acc.clip_grad_norm_(params,1.)
                     assert torch.isfinite(grad).item()
                 optimizer.step()
@@ -360,10 +411,15 @@ def train(arm, preflight=False, *, mmd_data=None, resume_from=None):
                 optimizer.zero_grad(set_to_none=True)
             acc.unwrap_model(network).adapter.clear()
             if acc.sync_gradients:
+                if joint:
+                    assert not acc.optimizer_step_was_skipped
                 step+=1
                 record=dict(step=step,seconds=time.monotonic()-start,lr=lr.get_last_lr()[0],grad=float(grad),
                             peak_gib=torch.cuda.max_memory_allocated()/2**30,
                             **{k:float(v.detach()) for k,v in raw.items()})
+                if joint:
+                    record.update(unet_lr=lr.get_last_lr()[0], condition_lr=lr.get_last_lr()[1],
+                                  epoch=(step - 1)//updates_per_epoch + 1)
                 logs.append(record)
                 if acc.is_main_process:
                     log_path=folder/'training_log.csv'
@@ -375,7 +431,9 @@ def train(arm, preflight=False, *, mmd_data=None, resume_from=None):
                 if acc.is_main_process and (step<=3 or step%25==0):
                     write(folder/'progress.json',record)
                     print('TRAIN',arm,json.dumps(record),flush=True)
-                if step%1000==0 or step==total or (mmd_data is not None and step%updates_per_epoch==0):
+                if (not (joint and preflight) and
+                        (step%1000==0 or step==total or
+                         (mmd_data is not None and not joint and step%updates_per_epoch==0))):
                     save(step,step==total)
                 if step>=total: break
         skip_batches=0
@@ -385,10 +443,21 @@ def train(arm, preflight=False, *, mmd_data=None, resume_from=None):
     if world>1: torch.distributed.all_gather_object(stream_values,stream)
     else: stream_values[0]=stream
     if acc.is_main_process:
+        if joint and preflight:
+            deltas = {name: float((param.detach() - before[name]).abs().max()) for name, param in probes.items()}
+            assert all(math.isfinite(v) and v > 0 for v in deltas.values()), deltas
+            write(ROOT/'audit/preflight.json', dict(passed=True, updates=step, world=world,
+                  gradients=gradients, parameter_deltas=deltas, initialization_sha256=initial_sha,
+                  peak_gib=torch.cuda.max_memory_allocated()/2**30, protocol_sha256=protocol_sha))
+            print('MMD_DTRS_JOINT_PREFLIGHT_PASSED', json.dumps(deltas), flush=True)
+            return
         write(folder/'complete.json',dict(arm=arm,updates=step,initial_sha256=initial_sha,
               trainable_parameters=sum(p.numel() for p in params),stream_hashes=stream_values,
               source_sha256=source_hashes,
               seconds=time.monotonic()-start,world=world,effective_batch=8,logs=logs[-10:],
+              **(dict(protocol_sha256=protocol_sha,
+                      trainable_groups={key: sum(p.numel() for p in values) for key, values in groups.items()})
+                 if joint else {}),
               checkpoint_sha256=sha(folder/('step%05d.pt'%step))))
         if preflight:
             write(ROOT/'audit/preflight.json',dict(passed=True,updates=step,
