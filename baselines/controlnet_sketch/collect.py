@@ -12,11 +12,11 @@ from .evaluate import read
 from .model import EPOCHS, MODEL, TOTAL_UPDATES, file_hash
 
 
-MEMBERS = (
+SCORE_MEMBERS = (
     "scores/summary.json", "scores/summary.csv", "scores/per_image.csv",
-    "manifests/splits.json", "manifests/test.json", "train/protocol.json",
-    "train/final/state.json", "images/inference_protocol.json",
+    "manifests/splits.json", "manifests/test.json",
 )
+MEMBERS = (*SCORE_MEMBERS, "train/protocol.json", "train/final/state.json", "images/inference_protocol.json")
 PAIRED = (
     "tcf_lab", "contour_f1", "silhouette_iou", "leak", "lpips", "cs_mmd_caption_x100",
     "deep_interior_lstar_band_mae",
@@ -31,6 +31,18 @@ def read_csv(path):
 
 
 def verify(root):
+    train_path = root/"train/protocol.json"
+    state = read(root/"train/final/state.json")
+    render = root/"images/inference_protocol.json"
+    train = read(train_path)
+    if (train["epochs"] != EPOCHS or train["world"] != 2 or state["step"] != TOTAL_UPDATES
+            or state["protocol"] != file_hash(train_path)
+            or state["protocol"] != read(render)["training_protocol_sha256"]):
+        raise ValueError("汇总与训练、生成记录未指向同一实验")
+    return verify_metrics(root, MODEL, EPOCHS, render)
+
+
+def verify_metrics(root, model, epochs, render):
     register = read(root/"manifests/splits.json")
     manifest.verify_register(register)
     test = root/"manifests/test.json"
@@ -45,15 +57,8 @@ def verify(root):
         r["target_also_in_training_split"] != str(r["id"] in overlap) for r in rows
     ):
         raise ValueError("逐图记录与测试描述或分组登记不符")
-    train_path = root/"train/protocol.json"
-    state = read(root/"train/final/state.json")
-    render = root/"images/inference_protocol.json"
     summary = read(root/"scores/summary.json")
-    train = read(train_path)
-    if (summary["model"] != MODEL or summary["epochs"] != EPOCHS or train["epochs"] != EPOCHS
-            or train["world"] != 2 or state["step"] != TOTAL_UPDATES
-            or state["protocol"] != file_hash(train_path)
-            or state["protocol"] != read(render)["training_protocol_sha256"]
+    if (summary["model"] != model or summary["epochs"] != epochs
             or summary["render_protocol_sha256"] != file_hash(render)):
         raise ValueError("汇总与训练、生成记录未指向同一实验")
     for name in ("summary.csv", "per_image.csv"):
@@ -85,14 +90,14 @@ def verify(root):
     return subset
 
 
-def collect(bundle, checksum, destination):
+def collect(bundle, checksum, destination, *, members=MEMBERS, verification=verify):
     if file_hash(bundle) != checksum.read_text(encoding="utf-8").split()[0].lower():
         raise ValueError("结果包 SHA-256 不匹配")
     destination.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination, prefix=".import-") as temporary:
         staged = Path(temporary)/"results"
         with tarfile.open(bundle, "r:gz") as archive:
-            for member in MEMBERS:
+            for member in members:
                 entry = archive.getmember(member)
                 if not entry.isfile():
                     raise ValueError("结果条目格式错误: " + member)
@@ -100,7 +105,7 @@ def collect(bundle, checksum, destination):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with archive.extractfile(entry) as source, path.open("wb") as target:
                     shutil.copyfileobj(source, target)
-        subset = verify(staged)
+        subset = verification(staged)
         subset_path = "scores/per_image_820.csv"
         with (staged/subset_path).open("w", encoding="utf-8-sig", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(subset[0]))
@@ -108,7 +113,7 @@ def collect(bundle, checksum, destination):
             writer.writerows(subset)
         final = destination/"results"
         if final.exists():
-            if any(file_hash(staged/name) != file_hash(final/name) for name in (*MEMBERS, subset_path)):
+            if any(file_hash(staged/name) != file_hash(final/name) for name in (*members, subset_path)):
                 raise ValueError("本地已有不同结果: " + str(final))
         else:
             staged.rename(final)

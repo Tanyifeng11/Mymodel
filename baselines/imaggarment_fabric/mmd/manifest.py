@@ -22,6 +22,11 @@ IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
 SUFFIXES = {"cloth": IMAGE_SUFFIXES, "sketch": IMAGE_SUFFIXES, "texture": IMAGE_SUFFIXES, "text": {".txt"}}
 
 
+def seed_for(sample_id):
+    digest = hashlib.sha256(("garment_test32_seed/" + sample_id).encode()).hexdigest()
+    return int(digest[:8], 16) % (2**31)
+
+
 def publish(path, content):
     if path.exists():
         if path.read_bytes() != content:

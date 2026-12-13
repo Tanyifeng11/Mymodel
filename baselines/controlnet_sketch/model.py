@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from ..imaggarment_fabric.mmd import manifest as mmd
+from ..imaggarment_fabric.mmd.manifest import seed_for
 
 
 MODEL = "ControlNet (Sketch)"
@@ -56,11 +57,6 @@ def pin(path, value):
                 raise ValueError(f"Run configuration changed: {path}")
     finally:
         os.unlink(stream.name)
-
-
-def seed_for(sample_id):
-    digest = hashlib.sha256(("garment_test32_seed/" + sample_id).encode()).hexdigest()
-    return int(digest[:8], 16) % (2**31)
 
 
 def load_rows(path, training, data=mmd.ROOT):
