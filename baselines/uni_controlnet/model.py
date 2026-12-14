@@ -142,8 +142,17 @@ def verify_upstream(upstream):
 
 
 def upstream_config(args, mode):
-    verify_upstream(args.upstream)
-    sys.path.insert(0, str(args.upstream.resolve()))
+    upstream = args.upstream.resolve()
+    verify_upstream(upstream)
+    sys.path.insert(0, str(upstream))
+    import models
+
+    # The upstream models directory is a namespace package. This checkout's
+    # regular models package takes precedence over it during import.
+    upstream_models = str(upstream / "models")
+    if upstream_models not in models.__path__:
+        models.__path__ = [upstream_models, *models.__path__]
+
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     from omegaconf import OmegaConf
