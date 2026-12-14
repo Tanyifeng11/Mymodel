@@ -13,10 +13,10 @@ MEMBERS = (*SCORE_MEMBERS, "images/protocol.json",
 
 def verify(root):
     render = root/"images/protocol.json"
-    verify_adapters(root, read(render))
+    training_world = verify_adapters(root, read(render))
     summary = read(root/"scores/summary.json")
     if (summary["local_epochs"] != EPOCHS_PER_BRANCH or summary["global_epochs"] != EPOCHS_PER_BRANCH
-            or summary["branch_updates"] != STEPS or summary["training_world"] != 2):
+            or summary["branch_updates"] != STEPS or summary["training_world"] != training_world):
         raise ValueError("汇总所记录的两分支训练进度不符")
     return verify_metrics(root, MODEL, 2*EPOCHS_PER_BRANCH, render)
 

@@ -23,6 +23,7 @@ from ..imaggarment_fabric.mmd import manifest as mmd
 MODEL = "Uni-ControlNet (Local + Global)"
 EPOCHS_PER_BRANCH = 50
 BATCH = 8
+TRAINING_WORLDS = (1, 2)
 BF_SOURCE_SHA256 = "22cced366e36f04b32464c91a76a8aae58799051214438e57195dfe18b009f71"
 REVISION = "4da003c334786c5c4edc1e369b724e0aa84f390a"
 RELEASE_SHA = "0379600297ad8840bc84d35c4d911d1e708b519e84ee6a5a0e570365ee64a5a9"
@@ -315,8 +316,8 @@ def record_completion(output, branch, weight_path, protocol_path):
 def train(args):
     import fcntl
     world, rank = int(os.getenv("WORLD_SIZE", "1")), int(os.getenv("RANK", "0"))
-    if world != 2 or args.batch_size * args.grad_accum * world != BATCH:
-        raise ValueError("Each MMD branch requires 2 GPUs and an effective batch of 8")
+    if world not in TRAINING_WORLDS or args.batch_size * args.grad_accum * world != BATCH:
+        raise ValueError("Each MMD branch requires 1 or 2 GPUs and an effective batch of 8")
     rows = records(args.manifest, args.branch)
     steps = STEPS[args.branch]
     config = common_config(args)
@@ -443,7 +444,7 @@ def load_adapter(model, path, branch, cfg):
     obj = load_torch(path)
     training = obj["protocol"]
     if (training["branch"] != branch or obj["step"] != training["updates"] or obj["step"] != STEPS[branch]
-            or training["epochs"] != EPOCHS_PER_BRANCH or training["world"] != 2
+            or training["epochs"] != EPOCHS_PER_BRANCH or training["world"] not in TRAINING_WORLDS
             or training["effective_batch"] != BATCH
             or training["manifest_sha256"] != mmd.REFERENCE["train"]["manifest_sha256"]):
         raise ValueError(f"Expected a completed {branch} checkpoint")

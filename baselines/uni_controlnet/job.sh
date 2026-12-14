@@ -29,17 +29,26 @@ status() {
 }
 trap 'status "failed at line $LINENO (exit $?)"' ERR
 base=baselines.uni_controlnet
-dual=(python -m torch.distributed.run --standalone --nproc_per_node=2 -m "$base.model")
+gpu_count="${1:-2}"
+worker=(python)
+case "$gpu_count" in
+    1) ;;
+    2) worker+=(-m torch.distributed.run --standalone --nproc_per_node=2) ;;
+    *) printf 'Expected 1 or 2 GPUs, received %s\n' "$gpu_count" >&2; exit 2 ;;
+esac
+worker+=(-m "$base.model")
+accumulation=$((8 / gpu_count))
 echo "source $(git rev-parse HEAD) on $(hostname)"
 status preparing
 python -m "$base.prepare"
 python -c 'from baselines.imaggarment_fabric.mmd.preflight import check; from baselines.uni_controlnet.prepare import MANIFESTS; check(MANIFESTS)'
 for branch in local global; do
     status "training-$branch-50-epochs"
-    "${dual[@]}" train --branch "$branch" --manifest "$run/manifests/train.json" --output "$run/train/$branch"
+    "${worker[@]}" train --branch "$branch" --grad-accum "$accumulation" \
+        --manifest "$run/manifests/train.json" --output "$run/train/$branch"
 done
 status generating-1059
-"${dual[@]}" infer --manifest "$run/manifests/test.json" --output "$run/images" \
+"${worker[@]}" infer --manifest "$run/manifests/test.json" --output "$run/images" \
     --local-checkpoint "$run/train/local/adapter.pt" --global-checkpoint "$run/train/global/adapter.pt"
 status scoring-1059-and-820
 python -m "$base.evaluate"

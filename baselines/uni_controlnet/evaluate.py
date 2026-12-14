@@ -2,7 +2,7 @@
 import json
 
 from ..imaggarment_fabric.mmd import manifest
-from .model import BATCH, EPOCHS_PER_BRANCH, MODEL, RELEASE_SHA, STEPS, file_hash
+from .model import BATCH, EPOCHS_PER_BRANCH, MODEL, RELEASE_SHA, STEPS, TRAINING_WORLDS, file_hash
 from .prepare import MANIFESTS, RUN
 
 
@@ -16,12 +16,13 @@ def verify_adapters(root, render, check_weights=False):
     if (render["dataset"] != "MMDGarment" or render["model"] != MODEL
             or render["manifest_sha256"] != test_hash or render["release_sha256"] != RELEASE_SHA):
         raise ValueError("出图协议与 MMD Uni-ControlNet 实验不符")
+    worlds = {}
     for branch, updates in STEPS.items():
         folder = root/"train"/branch
         done, train = read(folder/"complete.json"), read(folder/"protocol.json")
         if (train["branch"] != branch or done["branch"] != branch
                 or train["n"] != manifest.EXPECTED["train"] or train["manifest_sha256"] != train_hash
-                or train["world"] != 2 or train["effective_batch"] != BATCH
+                or train["world"] not in TRAINING_WORLDS or train["effective_batch"] != BATCH
                 or train["release_sha256"] != RELEASE_SHA
                 or train["updates"] != updates or done["updates"] != updates
                 or train["epochs"] != EPOCHS_PER_BRANCH or done["epochs"] != EPOCHS_PER_BRANCH
@@ -30,11 +31,13 @@ def verify_adapters(root, render, check_weights=False):
             raise ValueError("该分支的训练记录或权重与出图不符: " + branch)
         if check_weights and done["adapter_sha256"] != file_hash(folder/"adapter.pt"):
             raise ValueError("最终权重校验失败: " + branch)
+        worlds[branch] = train["world"]
+    return worlds["local"] if worlds["local"] == worlds["global"] else worlds
 
 
 def verified_generation():
     protocol = RUN/"images/protocol.json"
-    verify_adapters(RUN, read(protocol), check_weights=True)
+    training_world = verify_adapters(RUN, read(protocol), check_weights=True)
     registration = file_hash(protocol)
     test = MANIFESTS/"test.json"
     if file_hash(test) != manifest.REFERENCE["test"]["manifest_sha256"]:
@@ -56,15 +59,15 @@ def verified_generation():
         inputs.append(dict(product_id=sid, category="MMDGarment", gen_path=str(image),
                            photo_path=str(manifest.ROOT/row["cloth"]), sketch_path=str(sketch),
                            swatch_path=str(swatch), digest=digest))
-    return source, inputs, set(splits["test_targets_also_in_train"]), protocol
+    return source, inputs, set(splits["test_targets_also_in_train"]), protocol, training_world
 
 
 def main():
     from ..imaggarment_fabric.mmd.evaluate import score_records
 
-    source, inputs, overlap, protocol = verified_generation()
+    source, inputs, overlap, protocol, training_world = verified_generation()
     training = dict(local_epochs=EPOCHS_PER_BRANCH, global_epochs=EPOCHS_PER_BRANCH,
-                    branch_updates=STEPS, training_world=2)
+                    branch_updates=STEPS, training_world=training_world)
     score_records(source, inputs, overlap, output=RUN, model=MODEL, render_protocol=protocol, training=training)
 
 
