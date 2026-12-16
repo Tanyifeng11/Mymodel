@@ -14,9 +14,10 @@ from .score_band_mae import score_product
 from pytorch_fid.fid_score import calculate_frechet_distance
 
 
-def check(manifests=ROOT/"manifests", data=DATA):
-    if torch.cuda.device_count() != 2:
-        raise RuntimeError("Formal training needs two visible GPUs")
+def check(manifests=ROOT/"manifests", data=DATA, *, expected_gpus=2):
+    visible = torch.cuda.device_count()
+    if expected_gpus not in (1, 2) or visible != expected_gpus:
+        raise RuntimeError(f"Expected {expected_gpus} visible GPU(s), found {visible}")
     device = "cuda:0"
     row = read(manifests / "test.json")[0]
     sample = data / row["cloth"]

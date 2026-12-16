@@ -3,8 +3,8 @@
 #SBATCH --partition=gpu
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --gres=gpu:A30:2
-#SBATCH --cpus-per-task=8
+#SBATCH --gres=gpu:A30:1
+#SBATCH --cpus-per-task=4
 #SBATCH --mem=80G
 #SBATCH --time=7-00:00:00
 #SBATCH --requeue
@@ -29,7 +29,7 @@ status() {
 }
 trap 'status "failed at line $LINENO (exit $?)"' ERR
 base=baselines.uni_controlnet
-gpu_count="${1:-2}"
+gpu_count="${1:-${SLURM_GPUS_ON_NODE:-1}}"
 worker=(python)
 case "$gpu_count" in
     1) ;;
@@ -41,7 +41,10 @@ accumulation=$((8 / gpu_count))
 echo "source $(git rev-parse HEAD) on $(hostname)"
 status preparing
 python -m "$base.prepare"
-python -c 'from baselines.imaggarment_fabric.mmd.preflight import check; from baselines.uni_controlnet.prepare import MANIFESTS; check(MANIFESTS)'
+python -c 'import sys
+from baselines.imaggarment_fabric.mmd.preflight import check
+from baselines.uni_controlnet.prepare import MANIFESTS
+check(MANIFESTS, expected_gpus=int(sys.argv[1]))' "$gpu_count"
 for branch in local global; do
     status "training-$branch-50-epochs"
     "${worker[@]}" train --branch "$branch" --grad-accum "$accumulation" \
