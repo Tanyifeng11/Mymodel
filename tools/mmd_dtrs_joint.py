@@ -145,6 +145,24 @@ def prepare_renders(args):
         protocol_sha256=sha(args.protocol_path), selected_checkpoint="fixed final epoch"))
 
 
+def load_frozen_generator(args, checkpoint, config):
+    """Load the exported joint U-Net and adapters using the official inference path."""
+    import torch
+    from tools.m1_evaluation import prepare_inference
+
+    pipe, network = core.load_network(args.device, fresh_fusion=True, train_unet=True)
+    weights = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    names = {name for name, param in network.named_parameters() if param.requires_grad}
+    names.update(name for name, _ in network.named_buffers() if name.startswith("adapter.fusion."))
+    if (weights["network"].keys() != names or weights["step"] != config["updates"]
+            or weights["protocol_sha256"] != sha(args.protocol_path)):
+        raise ValueError("The exported joint generator is incomplete.")
+    network.load_trainable(weights["network"])
+    del weights
+    prepare_inference(args, pipe, network)
+    return pipe, network
+
+
 def render(args):
     import torch
     from PIL import Image
@@ -153,7 +171,6 @@ def render(args):
     from tools.e20_vae_fabric_score import pixels
     from tools.e20_vae_fabric_run import standard_decode
     from tools.e2_fft_experiment import write
-    from tools.m1_evaluation import prepare_inference
 
     rank = int(os.environ["LOCAL_RANK"])
     args.device = f"cuda:{rank}"
@@ -175,16 +192,7 @@ def render(args):
     if not need:
         return
     refiner.RefinementBlock.forward = torch.backends.cudnn.flags(enabled=False)(refiner.RefinementBlock.forward)
-    pipe, network = core.load_network(args.device, fresh_fusion=True, train_unet=True)
-    weights = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    names = {name for name, param in network.named_parameters() if param.requires_grad}
-    names.update(name for name, _ in network.named_buffers() if name.startswith("adapter.fusion."))
-    if (weights["network"].keys() != names or weights["step"] != config["updates"]
-            or weights["protocol_sha256"] != sha(args.protocol_path)):
-        raise ValueError("The exported joint generator is incomplete.")
-    network.load_trainable(weights["network"])
-    del weights
-    prepare_inference(args, pipe, network)
+    pipe, network = load_frozen_generator(args, checkpoint, config)
     model = refiner.SinglePassRefiner().to(args.device).eval().requires_grad_(False)
     refiner_state = torch.load(args.refiner, map_location="cpu", weights_only=True)
     model.load_state_dict(refiner_state["weights"], strict=True)

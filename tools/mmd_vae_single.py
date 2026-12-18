@@ -105,12 +105,12 @@ def archived_receipt(args, split, key, seed):
 
 
 @torch.inference_mode()
-def cache_rows(args, split, rows, pipe, network):
+def cache_rows(args, split, rows, pipe, network, *, check_archived=True):
     for index, row in enumerate(rows, 1):
         key = row["id"]
         path = cache_path(args, split, key)
         seed = evaluator.sample_seed(key)
-        baseline = archived_receipt(args, split, key, seed) if split in BASE_SCORES else None
+        baseline = archived_receipt(args, split, key, seed) if check_archived and split in BASE_SCORES else None
         if path.is_file():
             record = get_cached(args, split, row)
         else:

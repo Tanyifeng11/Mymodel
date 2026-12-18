@@ -17,7 +17,7 @@ def write_csv(path, rows):
     temporary.replace(path)
 
 
-def score(args):
+def score(args, *, variants=DECODERS, receipt_checker=verify_render, model_name=MODEL):
     import clip
     import cv2
     import numpy as np
@@ -49,7 +49,7 @@ def score(args):
     receipts = {}
     for row in rows:
         uid = row["id"]
-        receipts[uid] = verify_render(args, row, contract)
+        receipts[uid] = receipt_checker(args, row, contract)
         paths[uid] = {role: str(verify_file(args, row, role)) for role in ("cloth", "sketch", "texture")}
 
     torch.cuda.set_device(0)
@@ -68,7 +68,7 @@ def score(args):
     clip_model, preprocess = clip.load(str(clip_path), device=device, jit=False)
     clip_model.float().eval()
     truth_features = None
-    for variant in DECODERS:
+    for variant in variants:
         records = []
         for row in rows:
             uid = row["id"]
@@ -130,7 +130,7 @@ def score(args):
         write_csv(folder / "summary.csv", [dict(dataset="MMDGarment", split="test", cohort=key, epochs=EPOCHS,
                                                 n=value["n"], **value["metrics"]) for key, value in cohorts.items()])
         write(folder / "summary.json", dict(
-            model=MODEL, decoder=variant, dataset="MMDGarment", split="test", epochs=EPOCHS,
+            model=model_name, decoder=variant, dataset="MMDGarment", split="test", epochs=EPOCHS,
             **cohorts["all_official"], cohorts=cohorts,
             cs_reference="MMD official per-item English caption",
             cs_model="OpenAI CLIP ViT-B/32, cosine x100, unclipped, 77-token limit",
