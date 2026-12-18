@@ -45,8 +45,8 @@ def configure(args):
 
 
 def prepare(args, splits):
-    if args.out.resolve().is_relative_to(args.generator.resolve()) or (
-            args.out.resolve().is_relative_to(args.previous.resolve())):
+    output = args.out.resolve()
+    if {args.generator.resolve(), args.previous.resolve()}.intersection((output, *output.parents)):
         raise ValueError("Use a new output directory outside the existing runs.")
     render = read(args.parent.render_protocol_path)
     recorded = joint.verify_receipt(args.parent, args.parent.training / "complete.json", 63800, 2)
