@@ -11,7 +11,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 
 from models.e20_vae_refine import RefinementBlock, ResidualRefiner
-from models.e20_vae_fabric import safe_interior
+from models.e20_vae_fabric import lock_rgb, safe_interior
 from tools import bf_t3_frozen_core as core
 from tools import mmd_dtrs_evaluate as evaluator
 from tools.e20_vae_edge_data import VAE_WEIGHTS, atomic_torch, load_vae, rgb_tensor
@@ -191,13 +191,13 @@ def training_example(args, row, source):
                    None, gate(args, "train", row["id"]), target)
 
 
-def objective(model, vae, criterion, example, source):
-    raw = model(vae, example.latent, example.safe)
-    loss, _ = criterion(raw, raw, example, example.target, example.swatch, source == "gen", "blind")
+def objective(criterion, raw, example, source, lock_training_rgb=False):
+    result = lock_rgb(raw, example.standard, example.safe) if lock_training_rgb else raw
+    loss, _ = criterion(result, raw, example, example.target, example.swatch, source == "gen", "blind")
     return loss
 
 
-def qualify_training(args, vae, model, criterion, rows):
+def qualify_training(args, vae, model, criterion, rows, lock_training_rgb):
     row = next(row for row in rows[args.local_rank::WORLD] if gate(args, "train", row["id"]).any().item())
     gradients = {}
     for source in ("real", "gen"):
@@ -206,7 +206,7 @@ def qualify_training(args, vae, model, criterion, rows):
         raw = model(vae, ex.latent, ex.safe, shapes=shapes)
         if shapes != FEATURE_SHAPES or not torch.equal(raw, ex.standard):
             raise ValueError(f"Initial refiner output differs from cached standard decode: {source}.")
-        loss, _ = criterion(raw, raw, ex, ex.target, None, source == "gen", "blind")
+        loss = objective(criterion, raw, ex, source, lock_training_rgb)
         grads = torch.autograd.grad(loss * 256, tuple(block.output.weight for block in model.blocks.values()))
         gradients[source] = [float(gradient.float().norm() / 256) for gradient in grads]
         if not all(np.isfinite(value) and value > 0 for value in gradients[source]):
@@ -307,6 +307,7 @@ def select_checkpoint(history):
 def train(args, splits, vae, assets):
     folder = args.out / "training"
     resume = folder / "resume.pt"
+    lock_training_rgb = getattr(args, "lock_training_rgb", False)
     model = SinglePassRefiner().to(args.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=1e-4)
     scaler = torch.amp.GradScaler("cuda", init_scale=256, growth_interval=100000)
@@ -321,7 +322,7 @@ def train(args, splits, vae, assets):
         scaler.load_state_dict(state["scaler"])
         start, history = state["step"], state["history"]
     elif not (args.out / "selected.json").is_file():
-        qualify_training(args, vae, model, criterion, splits["train"])
+        qualify_training(args, vae, model, criterion, splits["train"], lock_training_rgb)
 
     distributed = DistributedDataParallel(model, device_ids=[args.local_rank])
     for step, order in enumerate(batches(len(splits["train"]))[start:], start + 1):
@@ -332,7 +333,8 @@ def train(args, splits, vae, assets):
         for offset, source in ((0, "real"), (2, "gen")):
             example = training_example(args, splits["train"][order[offset + args.local_rank]], source)
             with distributed.no_sync() if source == "real" else nullcontext():
-                loss = objective(distributed, vae, criterion, example, source)
+                raw = distributed(vae, example.latent, example.safe)
+                loss = objective(criterion, raw, example, source, lock_training_rgb)
                 scaler.scale(loss * 0.5).backward()
             local_loss += float(loss.detach()) * 0.5
         scale = scaler.get_scale()

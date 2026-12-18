@@ -17,6 +17,7 @@ data="$5"
 audit="$6"
 fabric="$7"
 out="$8"
+reuse_refit="${9:-}"
 python="$HOME/.conda/envs/Mymodel/bin/python"
 cd "$source_root"
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TOKENIZERS_PARALLELISM=false
@@ -33,6 +34,13 @@ status() {
 trap 'rc=$?; status "failed-exit-$rc"; exit "$rc"' ERR
 args=(--project "$project" --generator "$generator" --previous "$previous" --data "$data"
       --audit "$audit" --fabric "$fabric" --out "$out")
+archive_base=MMD_DTRS_Joint_VAE_Refit
+baselines=(baseline_4000_summary.json)
+if [[ -n "$reuse_refit" ]]; then
+    args+=(--reuse-refit "$reuse_refit")
+    archive_base=MMD_DTRS_Joint_VAE_RGBLock
+    baselines+=(baseline_3500_summary.json)
+fi
 run() {
     "$python" -m tools.mmd_dtrs_joint_vae "$1" "${args[@]}"
 }
@@ -44,13 +52,17 @@ dual() {
 status verifying-inputs
 [[ "$SLURM_GPUS_ON_NODE" == 2 ]]
 run prepare
-status capturing-train-and-validation-latents
-dual cache-fit
+if [[ -z "$reuse_refit" ]]; then
+    status capturing-train-and-validation-latents
+    dual cache-fit
+fi
 status training-refiner-and-selecting-on-validation
 dual train
 run prepare-test
-status capturing-official-test-latents
-dual cache-test
+if [[ -z "$reuse_refit" ]]; then
+    status capturing-official-test-latents
+    dual cache-test
+fi
 status generating-official-1059
 dual render-test
 status scoring-1059-and-820
@@ -60,9 +72,9 @@ run score
 status packaging
 (
     cd "$out"
-    results=MMD_DTRS_Joint_VAE_Refit_results.tar.gz
-    images=MMD_DTRS_Joint_VAE_Refit_images.tar
-    tar -czf "$results.tmp" scores comparison.csv baseline_4000_summary.json \
+    results="${archive_base}_results.tar.gz"
+    images="${archive_base}_images.tar"
+    tar -czf "$results.tmp" scores comparison.csv "${baselines[@]}" \
         protocol.json render_protocol.json splits.json selected.json training/validation.json \
         qualification.rank0.json qualification.rank1.json generated/receipts
     tar -cf "$images.tmp" generated/refit

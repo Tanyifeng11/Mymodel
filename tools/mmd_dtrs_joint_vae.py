@@ -24,6 +24,8 @@ from tools.mmd_dtrs_joint_score import score, write_csv
 VARIANT = "refit"
 PARENT_CHECKPOINT = "f636ae536f29579fedfad7302948eba86dce9feabf85893d4cf759511defc388"
 BASELINE_REFINER = "98ae857ed06e407bcb468b92be9119e1dd5d9ea72e69c93885bca491b17cdfa1"
+REFIT_PROTOCOL = "7977cda65cd8fb9d0f478c757b74e8c3d576bf3b4e194e3971849397f5806008"
+REFIT_SUMMARY = "7af8ea767e0f00a34e916414b04104e2b094e4564c3a921dd9f7903c35319b32"
 METRICS = ("fid", "kid_unscaled", "tcf_lab", "contour_f1", "silhouette_iou",
            "lpips", "leak", "cs_mmd_caption_x100", "deep_interior_lstar_band_mae")
 
@@ -40,6 +42,12 @@ def configure(args):
     args.render_protocol_path = args.out / "render_protocol.json"
     args.standard_root = args.out / "validation_baseline"
     args.baseline_scores = args.generator / "scores/refiner"
+    args.lock_training_rgb = args.reuse_refit is not None
+    if args.lock_training_rgb:
+        args.cache_root = args.reuse_refit / "cache"
+        args.cache_contract = REFIT_PROTOCOL
+        args.standard_root = args.reuse_refit / "validation_baseline"
+        args.refit_scores = args.reuse_refit / "scores/refit"
     args.generator_config = read(args.parent.protocol_path)
     args.checkpoint = args.parent.training / f"step{args.generator_config['updates']:05d}.pt"
 
@@ -83,6 +91,7 @@ def prepare(args, splits):
             raise ValueError(f"Baseline result integrity check failed: {name}")
     if baseline["render_protocol_sha256"] != sha(args.parent.render_protocol_path):
         raise ValueError("The baseline metrics belong to a different render.")
+    reuse = prepare_reused_refit(args, splits) if args.lock_training_rgb else {}
     frozen_write(args.out / "splits.json", official)
     frozen_write(args.protocol_path, dict(
         dataset="MMDGarment", generator_job=146936, generator_epoch=100,
@@ -101,8 +110,40 @@ def prepare(args, splits):
         refiner_trainer_sha256=sha(Path(vae.__file__)), driver_sha256=sha(Path(__file__)),
         scorer_revision=joint.SCORER_REVISION,
         reference_summary_sha256=sha(args.baseline_scores / "summary.json"),
+        **reuse,
     ))
     print("MMD_JOINT_VAE_READY", {k: len(v) for k, v in splits.items()}, flush=True)
+
+
+def prepare_reused_refit(args, splits):
+    source = args.reuse_refit.resolve()
+    output = args.out.resolve()
+    if output == source or source in output.parents:
+        raise ValueError("Use a separate output directory for the RGB-lock experiment.")
+    protocol = source / "protocol.json"
+    reference = args.refit_scores / "summary.json"
+    if ((source / "status").read_text().split()[-2:] != ["147845", "complete"]
+        or sha(protocol) != REFIT_PROTOCOL or sha(reference) != REFIT_SUMMARY
+        or read(source / "selected.json")["step"] != 3500
+        or read(protocol)["split_hashes"] != {k: sha(args.audit / v[0]) for k, v in SPLITS.items()}):
+        raise ValueError("The source must be the completed, audited 3500-step run from job 147845.")
+    reference_metrics = read(reference)
+    if (reference_metrics["render_protocol_sha256"] != sha(source / "render_protocol.json")
+        or any(sha(args.refit_scores / name) != digest
+               for name, digest in reference_metrics["files_sha256"].items())):
+        raise ValueError("The 3500-step reference scores changed.")
+    for split, rows in splits.items():
+        paths = {p.stem: p for p in (args.cache_root / split).glob("*.pt")}
+        if paths.keys() != {row["id"] for row in rows} or any(p.stat().st_size == 0 for p in paths.values()):
+            raise ValueError(f"Missing or incomplete job 147845 latent cache: {split}.")
+    validation = args.standard_root / "select/standard"
+    report = read(validation / "scores.json")
+    if (report["ids"] != [row["id"] for row in splits["select"]] or report["protocol"] != REFIT_PROTOCOL
+        or not (validation / "inception.npz").is_file()):
+        raise ValueError("Job 147845 validation data do not match this run.")
+    return dict(training_rgb_lock="blend with original decoder RGB using BF safe mask",
+                reused_latent_job=147845, reused_latent_protocol_sha256=REFIT_PROTOCOL,
+                refit_3500_summary_sha256=REFIT_SUMMARY)
 
 
 def local_device(args):
@@ -136,10 +177,12 @@ def validation_standard(args, rows, base_vae, assets):
     expected = [r["id"] for r in rows]
     if score_path.is_file():
         if (read(score_path)["ids"] != expected
-            or read(score_path)["protocol"] != args.contract
+            or read(score_path)["protocol"] != getattr(args, "cache_contract", args.contract)
             or not (directory / "inception.npz").is_file()):
             raise ValueError("Validation baseline belongs to another experiment.")
         return
+    if args.lock_training_rgb:
+        raise ValueError("Cannot replace the read-only job 147845 validation baseline.")
     (directory / "images").mkdir(parents=True, exist_ok=True)
     part = rows[args.local_rank::vae.WORLD]
     for row in part:
@@ -190,6 +233,8 @@ def prepare_test(args):
                   refiner_step=selected["step"], refiner_sha256=sha(checkpoint),
                   refiner_selection="567 validation items, group-disjoint from train and test",
                   protocol_sha256=args.contract)
+    if args.lock_training_rgb:
+        render["model"] = "DTRS 100 epochs + VAE trained with BF RGB lock, single-pass output"
     frozen_write(args.render_protocol_path, render)
 
 
@@ -247,9 +292,10 @@ def compare(args):
     old = read(args.baseline_scores / "summary.json")
     new_folder = args.out / "scores" / VARIANT
     new = read(new_folder / "summary.json")
+    refit = read(args.refit_scores / "summary.json") if args.lock_training_rgb else None
     for key in ("eval_weights", "shared_scorer_sha256", "band_scorer_sha256",
                 "masks_sha256", "scorer_revision", "cs_reference"):
-        if new[key] != old[key]:
+        if new[key] != old[key] or (refit is not None and new[key] != refit[key]):
             raise ValueError(f"Comparison protocol differs: {key}")
     if sha(args.baseline_scores / "summary.json") != read(args.protocol_path)["reference_summary_sha256"]:
         raise ValueError("The old baseline scores changed.")
@@ -258,9 +304,16 @@ def compare(args):
         lhs, rhs = old["cohorts"][cohort], new["cohorts"][cohort]
         if lhs["n"] != rhs["n"] or rhs["n"] != n or lhs["valid_counts"] != rhs["valid_counts"]:
             raise ValueError("Refit and old refiner were not scored on matching coverage.")
+        ref = refit["cohorts"][cohort] if refit is not None else None
+        if ref is not None and (ref["n"] != n or ref["valid_counts"] != rhs["valid_counts"]):
+            raise ValueError("The 3500-step reference has different coverage.")
         for key in METRICS:
             a, b = lhs["metrics"][key], rhs["metrics"][key]
-            compare_rows.append(dict(cohort=cohort, n=n, metric=key, old_4000=a, refit=b, delta=b-a))
+            row = dict(cohort=cohort, n=n, metric=key, old_4000=a, refit=b, delta=b-a)
+            if ref is not None:
+                value = ref["metrics"][key]
+                row.update(refit_3500=value, delta_vs_refit_3500=b-value)
+            compare_rows.append(row)
     def per_image(path):
         with path.open(encoding="utf-8-sig", newline="") as stream:
             return list(csv.DictReader(stream))
@@ -269,6 +322,12 @@ def compare(args):
     keys = ("id", "caption", "target_also_in_training_split", "deep_interior_pixels")
     if len(new_rows) != 1059 or [tuple(x[k] for k in keys) for x in old_rows] != [tuple(x[k] for k in keys) for x in new_rows]:
         raise ValueError("Paired assessment inputs do not match the published 4000-step baseline.")
+    if refit is not None:
+        refit_rows = per_image(args.refit_scores / "per_image.csv")
+        if ([tuple(x[k] for k in keys) for x in refit_rows] != [tuple(x[k] for k in keys) for x in new_rows]
+            or sha(args.refit_scores / "summary.json") != REFIT_SUMMARY):
+            raise ValueError("Paired assessment inputs do not match the 3500-step reference.")
+        frozen_write(args.out / "baseline_3500_summary.json", refit)
     subset = [row for row in new_rows if row["target_also_in_training_split"] == "False"]
     if len(subset) != 820:
         raise ValueError("Incomplete test subset.")
@@ -284,6 +343,8 @@ def main():
                                           "cache-test", "render-test", "score"))
     for name in ("project", "generator", "previous", "data", "audit", "fabric", "out"):
         parser.add_argument("--" + name, required=True, type=Path)
+    parser.add_argument("--reuse-refit", type=Path,
+                        help="Train with BF RGB locking using job 147845's existing latent cache.")
     args = parser.parse_args()
     configure(args)
     splits = audit_splits(args.audit)
@@ -296,11 +357,14 @@ def main():
         return
     if args.stage == "score":
         selected, _ = selected_checkpoint(args)
+        training = "RGB-lock-trained VAE" if args.lock_training_rgb else "refit VAE"
         score(args, variants=(VARIANT,), receipt_checker=verify_refit,
-              model_name=f"DTRS joint 100 epochs, refit VAE step {selected['step']}")
+              model_name=f"DTRS joint 100 epochs, {training} step {selected['step']}")
         compare(args)
         return
     local_device(args)
+    if args.lock_training_rgb and args.stage in ("cache-fit", "cache-test"):
+        raise ValueError("Job 147845 latent cache is read-only.")
     if args.stage == "cache-fit":
         capture(args, splits, ("train", "select"))
     elif args.stage == "cache-test":
